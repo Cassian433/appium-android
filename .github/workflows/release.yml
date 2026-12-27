@@ -72,9 +72,12 @@ jobs:
         id: head
         if: ${{ !inputs.dry_run }}
         env:
-          VERSIONED: ${{ steps.release.outputs.versioned }}
+          # '[][][]' when the release step did nothing
+          DONE: ${{ steps.release.outputs.versioned }}${{ steps.release.outputs.released }}${{ steps.release.outputs.published }}
         run: |
-          if [ "${VERSIONED:-[]}" != '[]' ] || [ "$(git ls-remote origin refs/heads/main | cut -f1)" = "$(git rev-parse HEAD)" ]; then
+          set -euo pipefail
+          remote="$(git ls-remote origin refs/heads/main | cut -f1)"
+          if [ "$DONE" != '[][][]' ] || [ "$remote" = "$(git rev-parse HEAD)" ]; then
             echo "current=true" >> "$GITHUB_OUTPUT"
           fi
 
@@ -88,7 +91,7 @@ jobs:
 
       # prepublishOnly leaves the APK behind after a publish; rebuild only if it's missing
       - name: Build the settings APK
-        if: ${{ fromJSON(steps.plan.outputs.assets || '{}')['io.appium.settings'] }}
+        if: ${{ !cancelled() && fromJSON(steps.plan.outputs.assets || '{}')['io.appium.settings'] }}
         run: |
           if [ ! -f packages/settings/apks/settings_apk-debug.apk ]; then
             npm run build:apk --workspace io.appium.settings
@@ -96,16 +99,17 @@ jobs:
 
       # Likewise for the server APKs
       - name: Build the uiautomator2-server APKs
-        if: ${{ fromJSON(steps.plan.outputs.assets || '{}')['appium-uiautomator2-server'] }}
+        if: ${{ !cancelled() && fromJSON(steps.plan.outputs.assets || '{}')['appium-uiautomator2-server'] }}
         run: |
           version="$(jq -r .version packages/uiautomator2-server/package.json)"
           apks=packages/uiautomator2-server/apks
           if [ ! -f "$apks/appium-uiautomator2-server-v${version}.apk" ] || [ ! -f "$apks/appium-uiautomator2-server-debug-androidTest.apk" ]; then
-            npm run build --workspace appium-uiautomator2-server
+            # A failed signing must not leave APKs behind for the upload
+            npm run build --workspace appium-uiautomator2-server || { rm -rf "$apks"; exit 1; }
           fi
 
       - name: Build the compose-playground APKs
-        if: ${{ fromJSON(steps.plan.outputs.assets || '{}')['compose-playground'] }}
+        if: ${{ !cancelled() && fromJSON(steps.plan.outputs.assets || '{}')['compose-playground'] }}
         working-directory: packages/compose-playground
         run: |
           ./gradlew assembleDebug assembleRelease
@@ -113,15 +117,16 @@ jobs:
           cp app/build/outputs/apk/release/app-release-unsigned.apk ComposePlayground-release.apk
 
       - name: Build the android-apidemos APKs
-        if: ${{ fromJSON(steps.plan.outputs.assets || '{}')['android-apidemos'] }}
+        if: ${{ !cancelled() && fromJSON(steps.plan.outputs.assets || '{}')['android-apidemos'] }}
         working-directory: packages/android-apidemos
         run: |
           ./gradlew assembleDebug assembleRelease
           cp app/build/outputs/apk/debug/app-debug.apk ApiDemos-debug.apk
           cp app/build/outputs/apk/release/app-release-unsigned.apk ApiDemos-release.apk
 
+      # Also after a failed build, so that the others still get attached
       - name: Upload the missing APKs
-        if: ${{ (steps.plan.outputs.assets || '{}') != '{}' }}
+        if: ${{ !cancelled() && (steps.plan.outputs.assets || '{}') != '{}' }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: npx --no appium-releaser upload-assets
