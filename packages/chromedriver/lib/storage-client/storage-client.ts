@@ -50,14 +50,17 @@ export class ChromedriverStorageClient {
    * Retrieves chromedriver mapping from the storage
    *
    * @param shouldParseNotes [true] - if set to `true`
-   * then additional chromedrivers info is going to be retrieved and
-   * parsed from release notes
+   * then additional info about the chromedrivers up to v73 is going to be
+   * retrieved and parsed from release notes
    * @returns Promise<ChromedriverDetailsMapping>
    */
   async retrieveMapping(shouldParseNotes = true): Promise<ChromedriverDetailsMapping> {
-    const retrieveResponseSafely = async ({url, accept}: StorageInfo): Promise<string | undefined> => {
+    const retrieveSafely = async (
+      {url, accept}: StorageInfo,
+      parse: (response: string) => ChromedriverDetailsMapping | Promise<ChromedriverDetailsMapping>,
+    ): Promise<ChromedriverDetailsMapping | undefined> => {
       try {
-        return await retrieveData(
+        const response = await retrieveData(
           url,
           {
             'user-agent': USER_AGENT,
@@ -65,6 +68,7 @@ export class ChromedriverStorageClient {
           },
           {timeout: this.timeout},
         );
+        return await parse(response);
       } catch (e) {
         const err = e as Error;
         log.debug(err.stack);
@@ -75,10 +79,14 @@ export class ChromedriverStorageClient {
         );
       }
     };
-    const [xmlStr, jsonStr] = await Promise.all(STORAGE_INFOS.map(retrieveResponseSafely));
+    const [legacyStorage, chromelabsStorage] = STORAGE_INFOS;
+    const [legacyMapping, chromelabsMapping] = await Promise.all([
+      retrieveSafely(legacyStorage, (xml) => parseGoogleapiStorageXml(xml, shouldParseNotes)),
+      retrieveSafely(chromelabsStorage, parseKnownGoodVersionsWithDownloadsJson),
+    ]);
     // Apply the best effort approach and fetch the mapping from at least one server if possible.
     // We'll fail later anyway if the target chromedriver version is not there.
-    if (!xmlStr && !jsonStr) {
+    if (!legacyMapping && !chromelabsMapping) {
       throw new Error(
         `Cannot retrieve the information about available Chromedrivers from ` +
           `${STORAGE_INFOS.map(({url}) => url).join(', ')}. Please make sure these URLs are available ` +
@@ -86,10 +94,7 @@ export class ChromedriverStorageClient {
           `consult the driver troubleshooting guide.`,
       );
     }
-    this.mapping = xmlStr ? await parseGoogleapiStorageXml(xmlStr, shouldParseNotes) : {};
-    if (jsonStr) {
-      Object.assign(this.mapping, parseKnownGoodVersionsWithDownloadsJson(jsonStr));
-    }
+    this.mapping = {...legacyMapping, ...chromelabsMapping};
     return this.mapping;
   }
 

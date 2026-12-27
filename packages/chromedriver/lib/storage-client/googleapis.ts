@@ -5,7 +5,14 @@ import {DOMParser} from '@xmldom/xmldom';
 import {asyncmap} from 'asyncbox';
 import {select as xpathSelect} from 'xpath';
 
-import {STORAGE_REQ_TIMEOUT_MS, GOOGLEAPIS_CDN, ARCH, CPU, APPLE_ARM_SUFFIXES} from '../constants.js';
+import {
+  STORAGE_REQ_TIMEOUT_MS,
+  GOOGLEAPIS_CDN,
+  ARCH,
+  CPU,
+  APPLE_ARM_SUFFIXES,
+  NEW_CD_VERSION_FORMAT_MAJOR_VERSION,
+} from '../constants.js';
 import type {AdditionalDriverDetails, ChromedriverDetails, ChromedriverDetailsMapping} from '../types.js';
 import {retrieveData} from '../utils.js';
 
@@ -79,8 +86,8 @@ export function parseNotes(content: string): AdditionalDriverDetails {
  *
  * @param xml - The chromedriver storage XML
  * @param shouldParseNotes [true] - If set to `true`
- * then additional drivers information is going to be parsed
- * and assigned to `this.mapping`
+ * then additional information about the drivers up to v73 is going to be
+ * parsed and assigned to `this.mapping`
  * @returns Promise<ChromedriverDetailsMapping>
  */
 export async function parseGoogleapiStorageXml(
@@ -94,7 +101,8 @@ export async function parseGoogleapiStorageXml(
     throw new Error('Cannot retrieve any valid Chromedriver entries from the storage config');
   }
 
-  const infoParsers: Array<() => Promise<void>> = [];
+  // All archives of the same driver version share the same release notes
+  const driversByNotesUrl = new Map<string, ChromedriverDetails[]>();
   const mapping: ChromedriverDetailsMapping = {};
   for (const driverNode of driverNodes) {
     const k = extractNodeText(findChildNode(driverNode, 'Key'));
@@ -133,6 +141,12 @@ export async function parseGoogleapiStorageXml(
     };
     mapping[key] = cdInfo;
 
+    const majorVersion = parseInt(versionSegment, 10);
+    if (majorVersion > NEW_CD_VERSION_FORMAT_MAJOR_VERSION) {
+      cdInfo.minBrowserVersion = `${majorVersion}`;
+      continue;
+    }
+
     const notesPath = `${cdInfo.version}/notes.txt`;
     const isNotesPresent = !!driverNodes.reduce(
       (acc, node) => Boolean(acc || findChildNode(node, 'Key', notesPath)),
@@ -148,14 +162,13 @@ export async function parseGoogleapiStorageXml(
       continue;
     }
 
-    infoParsers.push(async () => {
-      await retrieveAdditionalDriverInfo(key, `${GOOGLEAPIS_CDN}/${notesPath}`, cdInfo);
-    });
+    const notesUrl = `${GOOGLEAPIS_CDN}/${notesPath}`;
+    driversByNotesUrl.set(notesUrl, [...(driversByNotesUrl.get(notesUrl) ?? []), cdInfo]);
   }
   await asyncmap(
-    infoParsers,
-    async (parseInfo) => {
-      await parseInfo();
+    [...driversByNotesUrl],
+    async ([notesUrl, drivers]) => {
+      await retrieveAdditionalDriverInfo(notesUrl, drivers);
     },
     {concurrency: MAX_PARALLEL_DOWNLOADS},
   );
@@ -164,34 +177,40 @@ export async function parseGoogleapiStorageXml(
 }
 
 /**
- * Downloads chromedriver release notes and updates the driver info dictionary
+ * Downloads chromedriver release notes and updates the info of the drivers they belong to
  *
- * Mutates `infoDict` by setting `minBrowserVersion` if found in notes
- * @param driverKey - Driver version plus archive name
+ * Mutates `drivers` by setting `minBrowserVersion` if found in notes
  * @param notesUrl - The URL of chromedriver notes
- * @param infoDict - The dictionary containing driver info (will be mutated)
+ * @param drivers - The drivers these notes describe (will be mutated)
  * @param timeout - Request timeout in milliseconds
  */
 async function retrieveAdditionalDriverInfo(
-  driverKey: string,
   notesUrl: string,
-  infoDict: ChromedriverDetails,
+  drivers: ChromedriverDetails[],
   timeout = STORAGE_REQ_TIMEOUT_MS,
 ): Promise<void> {
-  const notes = await retrieveData(
-    notesUrl,
-    {
-      'user-agent': 'appium',
-      accept: '*/*',
-    },
-    {timeout},
-  );
-  const {minBrowserVersion} = parseNotes(notes);
-  if (!minBrowserVersion) {
-    log.debug(`The driver '${driverKey}' does not contain valid release notes at ${notesUrl}. Skipping it`);
+  let notes: string;
+  try {
+    notes = await retrieveData(
+      notesUrl,
+      {
+        'user-agent': 'appium',
+        accept: '*/*',
+      },
+      {timeout},
+    );
+  } catch (e) {
+    log.warn(`Cannot retrieve release notes from ${notesUrl}. Skipping them. Original error: ${(e as Error).message}`);
     return;
   }
-  infoDict.minBrowserVersion = minBrowserVersion;
+  const {minBrowserVersion} = parseNotes(notes);
+  if (!minBrowserVersion) {
+    log.debug(`There are no valid release notes at ${notesUrl}. Skipping them`);
+    return;
+  }
+  for (const driver of drivers) {
+    driver.minBrowserVersion = minBrowserVersion;
+  }
 }
 
 function extractNodeText(node: Node | null | undefined): string | null {
