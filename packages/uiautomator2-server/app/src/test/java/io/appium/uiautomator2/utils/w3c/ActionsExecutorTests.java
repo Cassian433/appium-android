@@ -17,6 +17,7 @@
 package io.appium.uiautomator2.utils.w3c;
 
 import android.graphics.Point;
+import android.view.MotionEvent;
 
 import com.google.gson.Gson;
 import com.google.gson.reflect.TypeToken;
@@ -27,6 +28,8 @@ import org.junit.Test;
 import org.junit.runner.RunWith;
 import org.robolectric.RobolectricTestRunner;
 
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 
 import io.appium.uiautomator2.StaticMocks;
@@ -35,8 +38,10 @@ import io.appium.uiautomator2.model.api.actions.W3CItemModel;
 import io.appium.uiautomator2.model.internal.CustomUiDevice;
 
 import static org.junit.Assert.assertEquals;
+import static org.junit.Assert.assertFalse;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.assertThrows;
+import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.anyInt;
 import static org.mockito.Mockito.mock;
 import static org.mockito.Mockito.when;
@@ -46,11 +51,107 @@ public class ActionsExecutorTests {
     @Rule
     public final StaticMocks staticMocks = new StaticMocks();
 
+    private final List<String> events = new ArrayList<>();
+    private final TouchState touches = new TouchState();
+    private int rejectedAction = -1;
+
     @Before
     public void setUp() {
         final CustomUiDevice device = mock(CustomUiDevice.class);
         when(device.getDisplaySize(anyInt())).thenReturn(new Point(1080, 2400));
+        when(device.injectInputEvent(any(MotionEvent.class))).thenAnswer(call -> {
+            MotionEvent event = call.getArgument(0);
+            StringBuilder description = new StringBuilder(MotionEvent.actionToString(event.getAction()));
+            for (int i = 0; i < event.getPointerCount(); i++) {
+                description.append(" ").append(event.getPointerId(i)).append("@").append((int) event.getX(i));
+            }
+            events.add(description.toString());
+            return event.getActionMasked() != rejectedAction;
+        });
         staticMocks.mock(CustomUiDevice.class).when(CustomUiDevice::getInstance).thenReturn(device);
+    }
+
+    private static final String DOWN = "{\"type\":\"pointerDown\",\"button\":0}";
+    private static final String UP = "{\"type\":\"pointerUp\",\"button\":0}";
+    private static final String PAUSE = "{\"type\":\"pause\",\"duration\":20}";
+
+    private static String move(int x) {
+        return "{\"type\":\"pointerMove\",\"duration\":0,\"x\":" + x + ",\"y\":20}";
+    }
+
+    private static String finger(String id, String... actions) {
+        return "{\"type\":\"pointer\",\"id\":\"" + id + "\",\"parameters\":{\"pointerType\":\"touch\"},"
+                + "\"actions\":[" + String.join(",", actions) + "]}";
+    }
+
+    private boolean perform(String... fingers) {
+        String json = "[" + String.join(",", fingers) + "]";
+        List<W3CItemModel> models = new Gson().fromJson(json, new TypeToken<List<W3CItemModel>>() { }.getType());
+        return touches.perform(models);
+    }
+
+    @Test
+    public void liftFirstFingerWhileAnotherPauses() {
+        assertTrue(perform(finger("a", move(10), DOWN, PAUSE, UP),
+                finger("b", move(20), DOWN, PAUSE, PAUSE, UP)));
+        assertEquals(Arrays.asList("ACTION_DOWN 0@10", "ACTION_POINTER_DOWN(1) 0@10 1@20",
+                "ACTION_POINTER_UP(0) 0@10 1@20", "ACTION_UP 1@20"), events);
+    }
+
+    @Test
+    public void useCurrentIndexAfterFirstFingerLifts() {
+        assertTrue(perform(finger("a", move(10), DOWN), finger("b", move(20), DOWN),
+                finger("c", move(30), DOWN)));
+        events.clear();
+        assertTrue(perform(finger("a", UP)));
+        assertTrue(perform(finger("c", UP)));
+        assertTrue(perform(finger("b", move(40))));
+        assertTrue(perform(finger("b", UP)));
+        assertEquals(Arrays.asList("ACTION_POINTER_UP(0) 0@10 1@20 2@30",
+                "ACTION_POINTER_UP(1) 1@20 2@30", "ACTION_MOVE 1@40", "ACTION_UP 1@40"), events);
+    }
+
+    @Test
+    public void relativeMoveAndUpCanShareATimestampInALaterRequest() {
+        assertTrue(perform(finger("a", move(10), DOWN)));
+        assertTrue(perform(finger("a",
+                "{\"type\":\"pointerMove\",\"duration\":0,\"origin\":\"pointer\",\"x\":5,\"y\":0}", UP)));
+        assertEquals(Arrays.asList("ACTION_DOWN 0@10", "ACTION_MOVE 0@15", "ACTION_UP 0@15"), events);
+    }
+
+    @Test
+    public void cancelResetsEveryFinger() {
+        assertTrue(perform(finger("a", move(10), DOWN), finger("b", move(20), DOWN)));
+        events.clear();
+        assertTrue(perform(finger("a", "{\"type\":\"pointerCancel\"}")));
+        assertTrue(perform(finger("b", move(30), DOWN, PAUSE, UP)));
+        assertEquals(Arrays.asList("ACTION_CANCEL 0@10 1@20", "ACTION_DOWN 0@30", "ACTION_UP 0@30"), events);
+    }
+
+    @Test
+    public void releaseRemainingTouchesInReverseOrderOnlyOnce() {
+        assertTrue(perform(finger("a", move(10), DOWN), finger("b", move(20), DOWN)));
+        events.clear();
+        assertTrue(touches.release());
+        assertTrue(touches.release());
+        assertEquals(Arrays.asList("ACTION_POINTER_UP(1) 0@10 1@20", "ACTION_UP 0@10"), events);
+    }
+
+    @Test
+    public void rejectedUpCanBeRetriedAfterCleanupFails() {
+        assertTrue(perform(finger("a", move(10), DOWN)));
+        rejectedAction = MotionEvent.ACTION_UP;
+        assertFalse(perform(finger("a", UP)));
+        rejectedAction = -1;
+        assertTrue(touches.release());
+        assertEquals(Arrays.asList("ACTION_DOWN 0@10", "ACTION_UP 0@10", "ACTION_UP 0@10", "ACTION_UP 0@10"), events);
+    }
+
+    @Test
+    public void rejectedSecondFingerOnlyReleasesTheFirst() {
+        rejectedAction = MotionEvent.ACTION_POINTER_DOWN;
+        assertFalse(perform(finger("a", move(10), DOWN), finger("b", move(20), DOWN)));
+        assertEquals(Arrays.asList("ACTION_DOWN 0@10", "ACTION_POINTER_DOWN(1) 0@10 1@20", "ACTION_UP 0@10"), events);
     }
 
     private static ActionsExecutor executorOfWheelItems(String items) {

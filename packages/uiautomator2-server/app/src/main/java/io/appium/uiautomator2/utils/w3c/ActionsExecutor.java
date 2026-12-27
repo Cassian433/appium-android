@@ -80,7 +80,14 @@ public class ActionsExecutor {
     private static final long NANOSECONDS_IN_MILLISECOND = 1000000;
     private final ActionTokens actionTokens;
 
+    private final TouchState touches;
+
     public ActionsExecutor(ActionTokens actionTokens) {
+        this(actionTokens, new TouchState());
+    }
+
+    ActionsExecutor(ActionTokens actionTokens, TouchState touches) {
+        this.touches = touches;
         this.actionTokens = actionTokens;
         this.keyCharacterMap = KeyCharacterMap.load(KeyCharacterMap.VIRTUAL_KEYBOARD);
     }
@@ -431,6 +438,9 @@ public class ActionsExecutor {
     }
 
     private boolean executeMotionEvents(List<MotionInputEventParams> events, long startTimestamp, Set<Integer> depressedMetaKeys) {
+        if (events.get(0).properties.toolType == MotionEvent.TOOL_TYPE_FINGER) {
+            return touches.dispatch(events, actionTokens.pointerSources, metaKeysToState(depressedMetaKeys));
+        }
         final MotionEvent.PointerProperties[] nonHoveringProps = filterPointerProperties(events, false);
         final MotionEvent.PointerProperties[] hoveringProps = filterPointerProperties(events, true);
         final MotionEvent.PointerCoords[] nonHoveringCoords = filterPointerCoordinates(events, false);
@@ -493,7 +503,7 @@ public class ActionsExecutor {
         return result;
     }
 
-    private static boolean injectMotionEvent(MotionEvent event, long eventTime) {
+    static boolean injectMotionEvent(MotionEvent event, long eventTime) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             final int displayId = Settings.get(CurrentDisplayId.class).getValue();
             try {
@@ -639,7 +649,9 @@ public class ActionsExecutor {
                 result &= executeKeyEvents(keyEvents, startTimestampMs, depressedMetaKeys);
             }
             if (!motionEvents.isEmpty()) {
-                result &= executeMotionEvents(motionEvents, startTimestampMs, depressedMetaKeys);
+                if (!executeMotionEvents(motionEvents, startTimestampMs, depressedMetaKeys)) {
+                    return false;
+                }
             }
             if (!wheelEvents.isEmpty()) {
                 result &= executeWheelEvents(wheelEvents, startTimestampMs, depressedMetaKeys);
