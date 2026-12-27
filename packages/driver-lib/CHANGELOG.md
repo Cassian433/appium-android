@@ -3,6 +3,13 @@
 All notable changes to this project will be documented in this file.
 See [Conventional Commits](https://conventionalcommits.org) for commit guidelines.
 
+## [17.0.15](https://github.com/appium/appium-android/compare/appium-android-driver@17.0.14...appium-android-driver@17.0.15) (2026-12-27)
+
+### Bug Fixes
+
+* **driver-lib:** recover from a failed screen recording start ([#283](https://github.com/appium/appium-android/issues/283)) ([edc32d3](https://github.com/appium/appium-android/commit/edc32d3e4d15cac68b33397da46f808be720bb3a))
+
+
 ## [17.0.14](https://github.com/appium/appium-android/compare/appium-android-driver@17.0.13...appium-android-driver@17.0.14) (2026-12-26)
 
 ### Bug Fixes
