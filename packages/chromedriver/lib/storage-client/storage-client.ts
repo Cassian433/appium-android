@@ -6,7 +6,16 @@ import {asyncmap} from 'asyncbox';
 import * as semver from 'semver';
 
 import {sha256File, trustChecksum} from '../checksums.js';
-import {STORAGE_REQ_TIMEOUT_MS, GOOGLEAPIS_CDN, USER_AGENT, CHROMELABS_URL, ARCH, OS, CPU} from '../constants.js';
+import {
+  STORAGE_REQ_TIMEOUT_MS,
+  GOOGLEAPIS_CDN,
+  USER_AGENT,
+  CHROMELABS_URL,
+  ARCH,
+  OS,
+  CPU,
+  NEW_CD_VERSION_FORMAT_MAJOR_VERSION,
+} from '../constants.js';
 import type {ChromedriverStorageClientOpts, SyncOptions, OSInfo, ChromedriverDetailsMapping} from '../types.js';
 import {getChromedriverDir, retrieveData, getOsInfo, convertToInt, getCpuType, compareVersions} from '../utils.js';
 import {parseKnownGoodVersionsWithDownloadsJson, parseLatestKnownGoodVersionsJson} from './chromelabs.js';
@@ -38,6 +47,7 @@ export class ChromedriverStorageClient {
   readonly chromedriverDir: string;
   readonly timeout: number;
   private mapping: ChromedriverDetailsMapping;
+  private areNotesParsed = false;
 
   constructor(args: ChromedriverStorageClientOpts = {}) {
     const {chromedriverDir = getChromedriverDir(), timeout = STORAGE_REQ_TIMEOUT_MS} = args;
@@ -81,7 +91,7 @@ export class ChromedriverStorageClient {
     };
     const [legacyStorage, chromelabsStorage] = STORAGE_INFOS;
     const [legacyMapping, chromelabsMapping] = await Promise.all([
-      retrieveSafely(legacyStorage, (xml) => parseGoogleapiStorageXml(xml, shouldParseNotes)),
+      retrieveSafely(legacyStorage, (xml) => parseGoogleapiStorageXml(xml, shouldParseNotes, this.timeout)),
       retrieveSafely(chromelabsStorage, parseKnownGoodVersionsWithDownloadsJson),
     ]);
     // Apply the best effort approach and fetch the mapping from at least one server if possible.
@@ -95,6 +105,7 @@ export class ChromedriverStorageClient {
       );
     }
     this.mapping = {...legacyMapping, ...chromelabsMapping};
+    this.areNotesParsed = shouldParseNotes;
     return this.mapping;
   }
 
@@ -106,8 +117,10 @@ export class ChromedriverStorageClient {
    * @returns The list of successfully synchronized driver keys
    */
   async syncDrivers(opts: SyncOptions = {}): Promise<string[]> {
-    if (util.isEmpty(this.mapping)) {
-      await this.retrieveMapping(!!opts.minBrowserVersion);
+    const shouldParseNotes =
+      !!opts.minBrowserVersion && parseInt(String(opts.minBrowserVersion), 10) <= NEW_CD_VERSION_FORMAT_MAJOR_VERSION;
+    if (util.isEmpty(this.mapping) || (shouldParseNotes && !this.areNotesParsed)) {
+      await this.retrieveMapping(shouldParseNotes);
     }
     if (util.isEmpty(this.mapping)) {
       throw new Error('Cannot retrieve chromedrivers mapping from Google storage');

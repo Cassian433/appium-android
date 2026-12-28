@@ -11,9 +11,9 @@ const LEGACY_KEYS = LEGACY_VERSIONS.flatMap((version) => [
   ...LEGACY_PLATFORMS.map((platform) => `${version}/chromedriver_${platform}.zip`),
   `${version}/notes.txt`,
 ]);
-const LEGACY_INDEX =
+const toLegacyIndex = (keys: string[]) =>
   '<ListBucketResult>' +
-  LEGACY_KEYS.map((key) => `<Contents><Key>${key}</Key><ETag>"etag"</ETag></Contents>`).join('') +
+  keys.map((key) => `<Contents><Key>${key}</Key><ETag>"etag"</ETag></Contents>`).join('') +
   '</ListBucketResult>';
 const CHROMELABS_INDEX = JSON.stringify({
   versions: ['115.0.5790.102', '158.0.8127.107'].map((version) => ({
@@ -29,8 +29,8 @@ const MODERN_KEY = '158.0.8127.107/chromedriver-linux64.zip';
 describe('ChromedriverStorageClient mapping retrieval', function () {
   let server: http.Server;
   let ChromedriverStorageClient: typeof StorageClient;
-  /** Response bodies by URL path. A missing one makes the server respond with 503 */
-  let responses: Record<string, string>;
+  /** Response bodies by URL path. A missing one makes the server respond with 503, a null one makes it hang */
+  let responses: Record<string, string | null>;
   let requestedNotes: string[];
 
   before(async function () {
@@ -38,6 +38,9 @@ describe('ChromedriverStorageClient mapping retrieval', function () {
       const url = String(req.url);
       if (url.endsWith('/notes.txt')) {
         requestedNotes.push(url);
+      }
+      if (responses[url] === null) {
+        return;
       }
       res.writeHead(url in responses ? 200 : 503);
       res.end(responses[url]);
@@ -60,7 +63,7 @@ describe('ChromedriverStorageClient mapping retrieval', function () {
   beforeEach(function () {
     requestedNotes = [];
     responses = {
-      '/legacy': LEGACY_INDEX,
+      '/legacy': toLegacyIndex(LEGACY_KEYS),
       '/chrome-for-testing/known-good-versions-with-downloads.json': CHROMELABS_INDEX,
     };
     responses['/legacy/2.46/notes.txt'] =
@@ -95,6 +98,29 @@ describe('ChromedriverStorageClient mapping retrieval', function () {
     assert.strictEqual(mapping['2.46/chromedriver_linux64.zip'].minBrowserVersion, null);
     assert.strictEqual(mapping['73.0.3683.68/chromedriver_linux64.zip'].minBrowserVersion, '73');
     assert.strictEqual(mapping[MODERN_KEY].minBrowserVersion, '158');
+  });
+
+  it('should give up on release notes after several timeouts', async function () {
+    const versions = Array.from({length: 20}, (_, i) => `2.${i + 20}`);
+    responses['/legacy'] = toLegacyIndex(versions.flatMap((v) => [`${v}/chromedriver_linux64.zip`, `${v}/notes.txt`]));
+    for (const version of versions) {
+      responses[`/legacy/${version}/notes.txt`] = null;
+    }
+    const mapping = await new ChromedriverStorageClient({timeout: 300}).retrieveMapping();
+    assert.ok(requestedNotes.length < 10, `Requested ${requestedNotes.length} files`);
+    assert.strictEqual(mapping[MODERN_KEY].minBrowserVersion, '158');
+  });
+
+  it('should only load release notes in syncDrivers for browsers that need them', async function () {
+    const client = new ChromedriverStorageClient();
+    // There are no drivers for this OS, so nothing is downloaded
+    const osInfo = {name: 'unknown', arch: '64', cpu: 'intel'};
+    await client.syncDrivers({minBrowserVersion: 120, osInfo});
+    assert.deepStrictEqual(requestedNotes, []);
+    await client.syncDrivers({minBrowserVersion: 72, osInfo});
+    assert.strictEqual(requestedNotes.length, 2);
+    await client.syncDrivers({minBrowserVersion: 72, osInfo});
+    assert.strictEqual(requestedNotes.length, 2);
   });
 
   it('should use Chrome for Testing if the legacy index cannot be parsed', async function () {
