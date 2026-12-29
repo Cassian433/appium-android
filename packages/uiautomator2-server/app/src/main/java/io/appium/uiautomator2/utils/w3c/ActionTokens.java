@@ -23,15 +23,35 @@ import androidx.annotation.Nullable;
 
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
+import java.util.Set;
 
 public class ActionTokens {
+    private final Set<Long> pauseStarts = new HashSet<>();
+    private boolean hasElementMoves;
     private boolean cancelPreviousGesture;
     private boolean endsPreviousGesture;
     private final Map<String, MotionEvent.PointerCoords> positions = new HashMap<>();
     private final List<String> pointerSources = new ArrayList<>();
     private final LongSparseArray<List<InputEventParams>> tokenizedActions = new LongSparseArray<>();
+
+    void addPauseStart(long delta) {
+        pauseStarts.add(delta);
+    }
+
+    boolean startsPauseAt(long delta) {
+        return pauseStarts.contains(delta);
+    }
+
+    void markElementMove() {
+        hasElementMoves = true;
+    }
+
+    boolean hasElementMoves() {
+        return hasElementMoves;
+    }
 
     boolean shouldCancelPreviousGesture() {
         return cancelPreviousGesture;
@@ -47,6 +67,10 @@ public class ActionTokens {
 
     void setEndsPreviousGesture(boolean ending) {
         endsPreviousGesture = ending;
+    }
+
+    void setPosition(String source, MotionEvent.PointerCoords coordinates) {
+        positions.put(source, coordinates);
     }
 
     Map<String, MotionEvent.PointerCoords> getPositions() {
