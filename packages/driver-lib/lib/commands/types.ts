@@ -326,8 +326,8 @@ export interface StartScreenRecordingOpts {
    * should be encoded as Base64 and passed as the endpount response value. An
    * exception will be thrown if the generated media file is too big to fit into
    * the available process memory. This option only has an effect if there is
-   * an active or a previously undelivered screen recording and `forceRestart`
-   * parameter is not set to `true`.
+   * an active screen recording and `forceRestart` parameter is not set to
+   * `true`.
    */
   remotePath?: string;
   /**
@@ -396,8 +396,8 @@ export interface StartScreenRecordingOpts {
    */
   bitRate?: string | number;
   /**
-   * Set to `true` to discard any active or previously undelivered screen
-   * recording and start a new recording immediately.
+   * Set to `true` to discard the active screen recording and start a new one
+   * immediately. A recording that could not be delivered before is always discarded.
    */
   forceRestart?: boolean;
 }
@@ -696,4 +696,6 @@ export interface ScreenRecordingProperties {
   records: string[];
   recordingProcess: SubProcess | null;
   stopped: boolean;
+  /** The recording was stopped, but not delivered, so its files were kept on the device. */
+  isUndelivered?: boolean;
 }

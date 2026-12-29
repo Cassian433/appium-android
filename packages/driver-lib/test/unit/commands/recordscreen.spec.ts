@@ -5,7 +5,6 @@ import {setImmediate} from 'node:timers/promises';
 
 import * as support from '@appium/support';
 import {ADB} from 'appium-adb';
-import {waitForCondition} from 'asyncbox';
 import sinon from 'sinon';
 import * as teenProcess from 'teen_process';
 import type {SubProcess} from 'teen_process';
@@ -37,6 +36,17 @@ describe('recording the screen', {timeout: 60000}, function () {
       sandbox.stub(adb, 'getApiLevel').resolves(26);
 
       await assert.rejects(driver.startRecordingScreen(), /Screen recording does not work on emulators/);
+    });
+
+    it('should end a session without a recording without calling the device shell', async function () {
+      const shell = sandbox.stub(adb, 'shell').resolves('');
+      const getProcessIds = sandbox.stub(adb, 'getProcessIdsByName').resolves([]);
+      sandbox.stub(adb, 'stopLogcat').resolves();
+
+      await driver.deleteSession();
+
+      sinon.assert.notCalled(getProcessIds);
+      sinon.assert.notCalled(shell);
     });
   });
 
@@ -148,10 +158,7 @@ describe('recording the screen', {timeout: 60000}, function () {
       });
       await assert.rejects(driver.startRecordingScreen({videoSize: '10000x10000'}), /has unexpectedly ended/);
 
-      sinon.assert.calledOnceWithExactly(
-        warn,
-        'The previous screen recording was discarded because the new recording failed to start.',
-      );
+      sinon.assert.calledOnceWithExactly(warn, sinon.match(/previous screen recording was discarded/));
       assert.equal(processes.length, 1);
       assert.equal(driver._screenRecordingProperties, undefined);
     });
@@ -195,12 +202,13 @@ describe('recording the screen', {timeout: 60000}, function () {
   describe('recording chunks', function () {
     let processes: FakeScreenRecord[];
     let fileExists: sinon.SinonStub;
+    let getProcessIds: sinon.SinonStub;
 
     beforeEach(function () {
       processes = [];
       sandbox.stub(driver, 'isEmulator').returns(false);
       sandbox.stub(adb, 'getApiLevel').resolves(34);
-      sandbox.stub(adb, 'getProcessIdsByName').resolves([]);
+      getProcessIds = sandbox.stub(adb, 'getProcessIdsByName').resolves([]);
       sandbox.stub(adb, 'screenrecord').callsFake(() => {
         const proc = new FakeScreenRecord();
         processes.push(proc);
@@ -230,14 +238,15 @@ describe('recording the screen', {timeout: 60000}, function () {
 
     it('should only clean up the failed chunk if a following one does not start', async function () {
       const shell = sandbox.stub(adb, 'shell').resolves('');
-      const rimraf = sandbox.stub(adb, 'rimraf').resolves();
+      const removed = Promise.withResolvers<void>();
+      const rimraf = sandbox.stub(adb, 'rimraf').callsFake(async () => removed.resolve());
       await driver.startRecordingScreen();
       const {records} = driver._screenRecordingProperties!;
       const [firstRecord] = records;
 
       fileExists.rejects(new Error('device offline'));
       processes[0].end();
-      await waitForCondition(() => rimraf.called, {waitMs: 5000, intervalMs: 10});
+      await removed.promise;
 
       assert.equal(processes.length, 2);
       assert.equal(processes[1].isRunning, false);
@@ -246,7 +255,7 @@ describe('recording the screen', {timeout: 60000}, function () {
       assert.equal(shell.called, false);
     });
 
-    describe('delivering a stopped recording', function () {
+    describe('recordings on the device', function () {
       const options = {remotePath: 'https://example.com/video.mp4'};
       const uploadError = new Error('upload rejected');
       let deviceFiles: Set<string>;
@@ -313,7 +322,7 @@ describe('recording the screen', {timeout: 60000}, function () {
         upload.onFirstCall().rejects(uploadError);
         await assert.rejects(driver.stopRecordingScreen(options), (err) => err === uploadError);
         assert.deepEqual([...deviceFiles], [firstChunk]);
-        sinon.assert.calledOnceWithExactly(warn, sinon.match(/kept.*stopRecordingScreen.*forceRestart/i));
+        sinon.assert.calledOnceWithExactly(warn, sinon.match(/kept.*stopRecordingScreen/));
 
         assert.equal(await driver.stopRecordingScreen(options), '');
         assert.equal(deviceFiles.size, 0);
@@ -348,6 +357,7 @@ describe('recording the screen', {timeout: 60000}, function () {
         const secondChunk = await startSecondChunk();
         deviceFiles.delete(firstChunk);
         await assert.rejects(driver.stopRecordingScreen(), /does not exist/);
+        sinon.assert.calledWith(warn, sinon.match(/missing/).and(sinon.match(firstChunk)));
         assert.equal(await driver.stopRecordingScreen(), Buffer.from(secondChunk).toString('base64'));
       });
 
@@ -355,7 +365,7 @@ describe('recording the screen', {timeout: 60000}, function () {
         deviceFiles.clear();
         await assert.rejects(driver.stopRecordingScreen(), /does not exist/);
         assert.equal(await driver.stopRecordingScreen(), '');
-        sinon.assert.notCalled(warn);
+        sinon.assert.calledOnceWithExactly(warn, sinon.match(/missing/).and(sinon.match(firstChunk)));
       });
 
       it('should keep a chunk that appears while the delivery fails', async function () {
@@ -384,14 +394,26 @@ describe('recording the screen', {timeout: 60000}, function () {
         sinon.assert.calledOnceWithExactly(warn, sinon.match(/folder is busy/));
       });
 
-      it('should deliver the kept recording before starting another one', async function () {
+      it('should discard the kept recording when starting another one', async function () {
         upload.rejects(uploadError);
         await assert.rejects(driver.stopRecordingScreen(options), (err) => err === uploadError);
+        const stop = sandbox.spy(driver, 'stopRecordingScreen');
+        warn.resetHistory();
+
+        assert.equal(await driver.startRecordingScreen(), '');
+        assert.equal(processes.length, 2);
+        assert.equal(deviceFiles.has(firstChunk), false);
+        sinon.assert.notCalled(stop);
+        sinon.assert.calledOnce(pull);
+        sinon.assert.calledOnce(upload);
+        sinon.assert.calledOnceWithExactly(warn, sinon.match(/could not be delivered.*discard/));
+      });
+
+      it('should propagate a delivery failure when starting over an active recording', async function () {
+        upload.rejects(uploadError);
         await assert.rejects(driver.startRecordingScreen(options), (err) => err === uploadError);
         assert.equal(processes.length, 1);
-
-        assert.equal(await driver.startRecordingScreen(), Buffer.from(firstChunk).toString('base64'));
-        assert.equal(processes.length, 2);
+        assert.equal(deviceFiles.has(firstChunk), true);
       });
 
       it('should discard the kept recording on forceRestart', async function () {
@@ -402,12 +424,59 @@ describe('recording the screen', {timeout: 60000}, function () {
         assert.equal(processes.length, 2);
       });
 
-      it('should delete the kept recording when the session ends', async function () {
-        upload.rejects(uploadError);
-        sandbox.stub(adb, 'stopLogcat').resolves();
-        await assert.rejects(driver.stopRecordingScreen(options), (err) => err === uploadError);
-        await driver.deleteSession();
-        assert.equal(deviceFiles.size, 0);
+      describe('when the session ends', function () {
+        beforeEach(function () {
+          sandbox.stub(adb, 'stopLogcat').resolves();
+          getProcessIds.callsFake(async () => (processes.some((proc) => proc.isOnDevice) ? [42] : []));
+          shell.withArgs(sinon.match.array.startsWith(['kill'])).callsFake(async () => {
+            processes.filter((proc) => proc.isOnDevice).forEach((proc) => proc.die());
+            return '';
+          });
+        });
+
+        it('should delete a kept recording', async function () {
+          upload.rejects(uploadError);
+          await assert.rejects(driver.stopRecordingScreen(options), (err) => err === uploadError);
+          getProcessIds.resetHistory();
+          await driver.deleteSession();
+          assert.equal(deviceFiles.size, 0);
+          sinon.assert.notCalled(getProcessIds);
+        });
+
+        it('should stop an active recording and delete all its chunks', async function () {
+          await startSecondChunk();
+          const proc = processes[1];
+          await driver.deleteSession();
+
+          assert.equal(proc.isOnDevice, false);
+          assert.equal(proc.isRunning, false);
+          assert.equal(deviceFiles.size, 0);
+          proc.end();
+          assert.equal(processes.length, 2);
+        });
+
+        it('should stop the local process and delete its file if the device kill fails', async function () {
+          shell.withArgs(sinon.match.array.startsWith(['kill'])).rejects(new Error('device offline'));
+          await driver.deleteSession();
+
+          sinon.assert.calledWith(warn, sinon.match(/device offline/));
+          assert.equal(processes[0].isRunning, false);
+          assert.equal(deviceFiles.size, 0);
+        });
+
+        it('should delete a chunk whose file check is still pending', async function () {
+          const fileCheck = Promise.withResolvers<boolean>();
+          fileExists.onSecondCall().returns(fileCheck.promise);
+          await startSecondChunk();
+          await driver.deleteSession();
+
+          fileCheck.resolve(true);
+          await setImmediate();
+          assert.equal(deviceFiles.size, 0);
+          assert.equal(processes[1].isRunning, false);
+          processes[1].end();
+          assert.equal(processes.length, 2);
+        });
       });
     });
   });
