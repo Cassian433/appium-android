@@ -55,7 +55,7 @@ public final class SessionActions {
 
     private boolean repeatsPress(List<W3CItemModel> items) {
         return items.stream()
-                .filter(item -> touches.isPressed(item.id))
+                .filter(item -> touches.isPressed(item.id) || touches.mouse.isPressed())
                 .flatMap(item -> item.actions.stream())
                 .anyMatch(action -> ActionsConstants.ACTION_ITEM_TYPE_POINTER_DOWN.equals(action.type));
     }

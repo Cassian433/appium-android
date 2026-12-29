@@ -53,6 +53,7 @@ public class TouchState {
         }
     }
 
+    final MouseState mouse = new MouseState();
     private List<Finger> pressed = new ArrayList<>();
     private long downTime;
     private long windowLookupTimeNs;
@@ -132,7 +133,7 @@ public class TouchState {
                     return windowDisappeared();
                 }
             }
-            return true;
+            return mouse.release() || windowDisappeared();
         } finally {
             cancelQuietly();
         }
@@ -159,7 +160,7 @@ public class TouchState {
     }
 
     boolean hasPressedPointers() {
-        return !pressed.isEmpty();
+        return !pressed.isEmpty() || mouse.isPressed();
     }
 
     boolean windowDisappeared() {
@@ -182,7 +183,11 @@ public class TouchState {
         return windowLookupTimeNs;
     }
 
-    void beginGesture(MotionEvent.PointerCoords point) {
+    void beginGestureIfIdle(MotionEvent.PointerCoords point) {
+        // A second input stream must not replace the first press's target window.
+        if (hasPressedPointers()) {
+            return;
+        }
         long start = System.nanoTime();
         try {
             gesture = new Gesture(targetWindow(point));
@@ -231,6 +236,11 @@ public class TouchState {
             Logger.warn("Could not cancel W3C touches: " + e.getMessage());
         } finally {
             pressed.clear();
+        }
+        try {
+            mouse.cancel();
+        } catch (RuntimeException e) {
+            Logger.warn("Could not cancel mouse: " + e.getMessage());
         }
     }
 
@@ -327,7 +337,7 @@ public class TouchState {
         List<Finger> next = new ArrayList<>(pressed);
         next.add(new Finger(source, nextId(), event.button, event.coordinates));
         if (pressed.isEmpty()) {
-            beginGesture(event.coordinates);
+            beginGestureIfIdle(event.coordinates);
             downTime = SystemClock.uptimeMillis();
         }
         int action = pressed.isEmpty() ? MotionEvent.ACTION_DOWN

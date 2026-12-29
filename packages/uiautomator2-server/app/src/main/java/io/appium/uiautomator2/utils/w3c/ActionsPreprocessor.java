@@ -73,8 +73,8 @@ public class ActionsPreprocessor {
         }
     }
 
-    // Stateless mouse and stylus paths drop a cancel and the preceding action.
-    private static List<W3CGestureModel> preprocessNonTouch(List<W3CGestureModel> gestures) {
+    // Only the stateless stylus path still drops a cancel and the preceding action.
+    private static List<W3CGestureModel> preprocessPen(List<W3CGestureModel> gestures) {
         // Preserve the tick slots of suppressed actions so parallel sources stay aligned.
         List<W3CGestureModel> result = new ArrayList<>(gestures);
         boolean skipPrevious = false;
@@ -144,9 +144,8 @@ public class ActionsPreprocessor {
             }
             validateGestures(actionId, actionType, actionItem.actions);
             if (actionItem.parameters != null
-                    && actionItem.parameters.pointerType != null
-                    && !ActionsConstants.POINTER_TYPE_TOUCH.equals(actionItem.parameters.pointerType)) {
-                actionItem.actions = preprocessNonTouch(actionItem.actions);
+                    && ActionsConstants.POINTER_TYPE_PEN.equals(actionItem.parameters.pointerType)) {
+                actionItem.actions = preprocessPen(actionItem.actions);
             }
         }
         if (pointerTypes.size() > 1) {
