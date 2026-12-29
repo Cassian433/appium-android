@@ -103,26 +103,18 @@ public class ActionsTokenizer {
         if (gesture.button != null && gesture.button < 0) {
             throw new ActionsParseException("Pointer button cannot be negative");
         }
-        if (toolType == MotionEvent.TOOL_TYPE_FINGER) {
-            // Ignore button code conversion for the unsupported tool type
-            return gesture.button == null ? 0 : gesture.button;
-        }
-
+        // Compare W3C button numbers across requests. Only convert mouse buttons at injection.
         int button = gesture.button == null ? MOUSE_BUTTON_LEFT : gesture.button;
-        // W3C button codes are different from Android constants. Converting...
+        if (toolType != MotionEvent.TOOL_TYPE_STYLUS) {
+            return button;
+        }
         switch (button) {
             case MOUSE_BUTTON_LEFT:
-                if (toolType == MotionEvent.TOOL_TYPE_STYLUS) {
-                    return MotionEvent.BUTTON_STYLUS_PRIMARY;
-                }
-                return MotionEvent.BUTTON_PRIMARY;
+                return MotionEvent.BUTTON_STYLUS_PRIMARY;
             case MOUSE_BUTTON_MIDDLE:
                 return MotionEvent.BUTTON_TERTIARY;
             case MOUSE_BUTTON_RIGHT:
-                if (toolType == MotionEvent.TOOL_TYPE_STYLUS) {
-                    return MotionEvent.BUTTON_STYLUS_SECONDARY;
-                }
-                return MotionEvent.BUTTON_SECONDARY;
+                return MotionEvent.BUTTON_STYLUS_SECONDARY;
             default:
                 return button;
         }
@@ -566,7 +558,9 @@ public class ActionsTokenizer {
         private final String actionId;
         private final boolean touch;
         private final boolean mouse;
+        private final boolean tracksPress;
         private final boolean continuingTouch;
+        private final boolean otherMouseHeld;
         private long timeDelta;
         private long chainEntryPointDelta;
         private long recentUpDelta;
@@ -585,11 +579,17 @@ public class ActionsTokenizer {
             tokenizedActions.getPointerSources().add(actionId);
             touch = props.toolType == MotionEvent.TOOL_TYPE_FINGER;
             mouse = props.toolType == MotionEvent.TOOL_TYPE_MOUSE;
+            tracksPress = touch || mouse;
+            final MotionInputEventParams heldMouse = mouse ? touches.mouse.pressedBy(actionId) : null;
             continuingTouch = touch && touches.isPressed(actionId);
+            otherMouseHeld = mouse && heldMouse == null && touches.mouse.isPressed();
             recentUpDelta = -1;
             recentDownDelta = -1;
-            if (touch) {
-                position = touches.coordinates(actionId);
+            isPointerDown = heldMouse != null;
+            recentButton = heldMouse == null ? 0 : heldMouse.button;
+            position = tracksPress ? touches.coordinates(actionId) : null;
+            if (heldMouse != null) {
+                position = heldMouse.coordinates;
             }
         }
 
@@ -637,9 +637,16 @@ public class ActionsTokenizer {
         }
 
         private void handlePointerDown(W3CGestureModel gesture, int tick) {
+            if (otherMouseHeld) {
+                throw new ActionsParseException("Another mouse is already pressed");
+            }
             int button = extractButton(gesture, props.toolType);
-            if (touch && isPointerDown && button == recentButton) {
+            if (tracksPress && isPointerDown && button == recentButton) {
                 return;
+            }
+            if (mouse && isPointerDown) {
+                throw new ActionsParseException("Cannot press mouse button " + button
+                        + " while button " + recentButton + " is already held by '" + actionId + "'");
             }
             if (isPointerDown || recentDownDelta == timeDelta) {
                 throw new ActionsParseException(
@@ -654,7 +661,7 @@ public class ActionsTokenizer {
             recentButton = button;
             recordEventParams(timeDelta, new MotionInputEventParams(chainEntryPointDelta, MotionEvent.ACTION_DOWN,
                     requirePosition(actionId, position), recentButton, props, tick));
-            if (touch) {
+            if (tracksPress) {
                 recentUpDelta = -1;
             }
             isPointerDown = true;
@@ -663,7 +670,7 @@ public class ActionsTokenizer {
 
         private void handlePointerUp(W3CGestureModel gesture, int tick) {
             int button = extractButton(gesture, props.toolType);
-            if (touch) {
+            if (tracksPress) {
                 // For a touch held across requests, dispatch checks the active finger's button.
                 if (!(isPointerDown || continuingTouch)) {
                     return;
@@ -672,7 +679,7 @@ public class ActionsTokenizer {
                     return;
                 }
             } else if (recentUpDelta == timeDelta) {
-                throw new ActionsParseException("Duplicate pointer release in '" + actionId + "'");
+                throw new ActionsParseException("Duplicate stylus release in '" + actionId + "'");
             }
             recordEventParams(timeDelta, new MotionInputEventParams(chainEntryPointDelta, MotionEvent.ACTION_UP,
                     requirePosition(actionId, position), button, props, tick));
@@ -680,7 +687,7 @@ public class ActionsTokenizer {
             recentButton = 0;
             chainEntryPointDelta = timeDelta;
             recentUpDelta = timeDelta;
-            if (touch) {
+            if (tracksPress) {
                 recentDownDelta = -1;
             }
         }
@@ -690,11 +697,17 @@ public class ActionsTokenizer {
             final MotionEvent.PointerCoords previous = position;
             final MotionEvent.PointerCoords endCoordinates = prepareMoveTarget(actionId, gesture, previous);
             position = endCoordinates;
-            if (touch) {
+            if (tracksPress) {
                 tokenizedActions.getPositions().put(actionId, position);
             }
+            // Android has one mouse stream. Hovering must not cancel another source's drag.
+            if (otherMouseHeld) {
+                timeDelta += duration;
+                recordEventParams(timeDelta, null);
+                return;
+            }
             if (duration < EVENT_INJECTION_DELAY_MS) {
-                if (touch && (isPointerDown || continuingTouch)) {
+                if (tracksPress && (isPointerDown || continuingTouch)) {
                     recordEventParams(timeDelta, new MotionInputEventParams(chainEntryPointDelta,
                             MotionEvent.ACTION_MOVE, endCoordinates,
                             recentButton, props, tick));

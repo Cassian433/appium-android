@@ -198,7 +198,7 @@ import {ANDROID_DRIVER_CONSTRAINTS} from './constraints.js';
 import type {AndroidDriverConstraints} from './constraints.js';
 import {executeMethodMap} from './execute-method-map.js';
 import {newMethodMap} from './method-map.js';
-import {parseArray} from './utils.js';
+import {parseArray, runCleanup} from './utils.js';
 // Bare imports make sure `declare module` augmentations in the command modules
 // reach the emitted `driver.d.ts` import graph of downstream drivers.
 import './commands/app-management.js';
@@ -248,13 +248,14 @@ const EMULATOR_PATTERN = /\bemulator\b/i;
  * Removes all session web socket handlers
  */
 async function removeAllSessionWebSocketHandlers(this: AndroidDriver): Promise<void> {
-  if (!this.sessionId || typeof this.server?.getWebSocketHandlers !== 'function') {
+  const {server} = this;
+  if (!this.sessionId || typeof server?.getWebSocketHandlers !== 'function') {
     return;
   }
 
-  const activeHandlers = await this.server.getWebSocketHandlers(this.sessionId);
+  const activeHandlers = await server.getWebSocketHandlers(this.sessionId);
   for (const pathname of Object.keys(activeHandlers)) {
-    await this.server.removeWebSocketHandler(pathname);
+    await runCleanup(this.log, `remove WebSocket handler ${pathname}`, () => server.removeWebSocketHandler(pathname));
   }
 }
 
@@ -406,23 +407,31 @@ class AndroidDriver<C extends AndroidDriverConstraints = AndroidDriverConstraint
   }
 
   override async deleteSession(sessionId?: string | null) {
-    await removeAllSessionWebSocketHandlers.bind(this)();
-    await stopAllMediaStreams.bind(this)();
-    // The recording has not been delivered, and there is no way to request it after the session ends
-    await discardScreenRecording.bind(this)();
-
+    const steps = [
+      ['remove session WebSocket handlers', () => removeAllSessionWebSocketHandlers.call(this)],
+      ['stop media streams', () => stopAllMediaStreams.call(this)],
+      // The recording has not been delivered, and there is no way to request it after the session ends
+      ['discard the screen recording', () => discardScreenRecording.call(this)],
+      ['remove logcat listeners', () => this.adb?.logcat?.removeAllListeners()],
+      ['stop the logcat process', () => this.adb?.stopLogcat()],
+      [
+        'remove the BiDi log listener',
+        () => {
+          if (this._bidiServerLogListener) {
+            this.log.unwrap().off('log', this._bidiServerLogListener);
+          }
+        },
+      ],
+    ] as const;
+    for (const [action, step] of steps) {
+      await runCleanup(this.log, action, step);
+    }
     try {
-      this.adb?.logcat?.removeAllListeners();
-      await this.adb?.stopLogcat();
-    } catch (e) {
-      this.log.warn(`Cannot stop the logcat process. Original error: ${e instanceof Error ? e.message : String(e)}`);
+      // Unlike the steps above, a failure here means the session was not deleted properly, so report it
+      await super.deleteSession(sessionId);
+    } finally {
+      this.sessionId = null;
     }
-
-    if (this._bidiServerLogListener) {
-      this.log.unwrap().off('log', this._bidiServerLogListener);
-    }
-
-    await super.deleteSession(sessionId);
   }
 }
 
