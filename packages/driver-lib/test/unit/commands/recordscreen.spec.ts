@@ -322,7 +322,7 @@ describe('recording the screen', {timeout: 60000}, function () {
         upload.onFirstCall().rejects(uploadError);
         await assert.rejects(driver.stopRecordingScreen(options), (err) => err === uploadError);
         assert.deepEqual([...deviceFiles], [firstChunk]);
-        sinon.assert.calledOnceWithExactly(warn, sinon.match(/kept.*stopRecordingScreen/));
+        sinon.assert.calledOnceWithExactly(warn, sinon.match(/kept.*retrieve/));
 
         assert.equal(await driver.stopRecordingScreen(options), '');
         assert.equal(deviceFiles.size, 0);
@@ -348,6 +348,7 @@ describe('recording the screen', {timeout: 60000}, function () {
         pull.onSecondCall().rejects(new Error('device offline'));
         shell.onFirstCall().rejects(new Error('device offline'));
         await assert.rejects(driver.stopRecordingScreen(), /device offline/);
+        sinon.assert.calledWith(warn, sinon.match(/cannot check.*device offline/i));
 
         assert.equal(await driver.stopRecordingScreen(), Buffer.from(firstChunk + secondChunk).toString('base64'));
         assert.equal(deviceFiles.size, 0);

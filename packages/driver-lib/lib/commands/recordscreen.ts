@@ -243,7 +243,7 @@ async function deliverRecording(
 
 async function keepUndeliveredRecording(this: AndroidDriver, props: ScreenRecordingProperties): Promise<void> {
   const {records} = props;
-  const missing = await listMissingFiles(this.adb, records);
+  const missing = await listMissingFiles.bind(this)(records);
   if (missing.length) {
     this.log.warn(`These screen recording chunks are missing on the device: ${missing.join(', ')}`);
     // A chunk that is still starting adds itself to the same array
@@ -255,20 +255,27 @@ async function keepUndeliveredRecording(this: AndroidDriver, props: ScreenRecord
   }
   props.isUndelivered = true;
   this.log.warn(
-    'The screen recording was kept on the device. Call stopRecordingScreen again to retrieve it ' +
+    'The screen recording was kept on the device. Stop the screen recording again to retrieve it ' +
       'before a new recording is started or the session ends.',
   );
 }
 
-async function listMissingFiles(adb: ADB, paths: string[]): Promise<string[]> {
+async function listMissingFiles(this: AndroidDriver, paths: string[]): Promise<string[]> {
   try {
-    const output = await adb.shell(['sh', '-c', 'for f in "$@"; do [ -e "$f" ] || echo "$f"; done', 'sh', ...paths]);
+    const output = await this.adb.shell([
+      'sh',
+      '-c',
+      'for f in "$@"; do [ -e "$f" ] || echo "$f"; done',
+      'sh',
+      ...paths,
+    ]);
     return output
       .split('\n')
       .map((line) => line.trim())
       .filter(Boolean);
-  } catch {
+  } catch (err) {
     // The device may be offline, which does not mean that the files are gone
+    this.log.warn(`Cannot check which screen recording chunks are still on the device: ${(err as Error).message}`);
     return [];
   }
 }
