@@ -187,7 +187,7 @@ import {
 import {mobileNfc} from './commands/nfc.js';
 import {getPerformanceData, getPerformanceDataTypes, mobileGetPerformanceData} from './commands/performance.js';
 import {mobileChangePermissions, mobileGetPermissions} from './commands/permissions.js';
-import {startRecordingScreen, stopRecordingScreen} from './commands/recordscreen.js';
+import {discardScreenRecording, startRecordingScreen, stopRecordingScreen} from './commands/recordscreen.js';
 import {getStrings, ensureDeviceLocale} from './commands/resources.js';
 import {mobileShell} from './commands/shell.js';
 import {mobileStartScreenStreaming, mobileStopScreenStreaming} from './commands/streamscreen.js';
@@ -408,6 +408,8 @@ class AndroidDriver<C extends AndroidDriverConstraints = AndroidDriverConstraint
   override async deleteSession(sessionId?: string | null) {
     await removeAllSessionWebSocketHandlers.bind(this)();
     await stopAllMediaStreams.bind(this)();
+    // The recording has not been delivered, and there is no way to request it after the session ends
+    await discardScreenRecording.bind(this)();
 
     try {
       this.adb?.logcat?.removeAllListeners();

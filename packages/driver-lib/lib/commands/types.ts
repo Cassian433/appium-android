@@ -326,8 +326,8 @@ export interface StartScreenRecordingOpts {
    * should be encoded as Base64 and passed as the endpount response value. An
    * exception will be thrown if the generated media file is too big to fit into
    * the available process memory. This option only has an effect if there is
-   * screen recording process in progreess and `forceRestart` parameter is not
-   * set to `true`.
+   * an active or a previously undelivered screen recording and `forceRestart`
+   * parameter is not set to `true`.
    */
   remotePath?: string;
   /**
@@ -396,11 +396,8 @@ export interface StartScreenRecordingOpts {
    */
   bitRate?: string | number;
   /**
-   * Whether to try to catch and upload/return the currently running screen
-   * recording
-   *
-   * Set to `true` top ignore the result of the currently-running screen
-   * recording and start a new recording immediately
+   * Set to `true` to discard any active or previously undelivered screen
+   * recording and start a new recording immediately.
    */
   forceRestart?: boolean;
 }
