@@ -63,15 +63,14 @@ export async function initBundletool(this: ADB): Promise<void> {
 /**
  * Retrieve the API level of the device under test.
  *
- * @return The API level as integer number, for example 26 for
- *                  Android Oreo. The result of this method is cached, so all the further
- * calls return the same value as the first one.
+ * @returns The API level, cached until a different device is selected.
  */
 export async function getApiLevel(this: ADB): Promise<number> {
-  if (Number.isInteger(this._apiLevel)) {
-    return this._apiLevel as number;
+  if (this._apiLevel !== undefined) {
+    return this._apiLevel;
   }
 
+  const deviceId = this.curDeviceId;
   try {
     const strOutput = await this.getDeviceProperty('ro.build.version.sdk');
     let apiLevel = parseInt(strOutput.trim(), 10);
@@ -88,12 +87,14 @@ export async function getApiLevel(this: ADB): Promise<number> {
       apiLevel++;
     }
 
-    this._apiLevel = apiLevel;
-    log.debug(`Device API level: ${this._apiLevel}`);
-    if (isNaN(this._apiLevel)) {
+    if (isNaN(apiLevel)) {
       throw new Error(`The actual output '${strOutput}' cannot be converted to an integer`);
     }
-    return this._apiLevel;
+    if (deviceId === this.curDeviceId) {
+      this._apiLevel = apiLevel;
+    }
+    log.debug(`Device API level: ${apiLevel}`);
+    return apiLevel;
   } catch (e) {
     throw new Error(`Error getting device API level. Original error: ${(e as Error).message}`, {
       cause: e,

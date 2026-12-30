@@ -53,14 +53,8 @@ export class ADB implements ADBOptions {
   adbPort?: number;
   _apiLevel: number | undefined;
   _logcatStartupParams: LogcatOpts | undefined;
-  _doesPsSupportAOption: boolean | undefined;
-  _isPgrepAvailable: boolean | undefined;
-  _canPgrepUseFullCmdLineSearch: boolean | undefined;
-  _isPidofAvailable: boolean | undefined;
   _memoizedFeatures: (() => Promise<string>) | undefined;
-  _areExtendedLsOptionsSupported: boolean | undefined;
   remoteAppsCache: LRUCache<string, string> | undefined;
-  _isLockManagementSupported: boolean | undefined;
 
   sdkRoot?: string;
   udid?: string;

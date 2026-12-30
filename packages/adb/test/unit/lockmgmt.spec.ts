@@ -22,16 +22,28 @@ describe('lock management', function () {
 
   describe('isLockManagementSupported', function () {
     for (const apiLevel of [26, 27, 36]) {
-      it(`checks and caches support using only the API level (API ${apiLevel})`, async function () {
+      it(`checks support using only the API level (API ${apiLevel})`, async function () {
         const adb = new ADB();
-        const getApiLevel = sandbox.stub(adb, 'getApiLevel').resolves(apiLevel);
+        sandbox.stub(adb, 'getApiLevel').resolves(apiLevel);
         const shell = sandbox.stub(adb, 'adbExec');
         assert.strictEqual(await adb.isLockManagementSupported(), apiLevel >= 27);
-        assert.strictEqual(await adb.isLockManagementSupported(), apiLevel >= 27);
-        sinon.assert.calledOnce(getApiLevel);
         sinon.assert.notCalled(shell);
       });
     }
+
+    it('checks support again after switching devices', async function () {
+      const adb = new ADB({udid: 'older'});
+      const sdk = sandbox.stub(adb, 'getDeviceProperty').withArgs('ro.build.version.sdk');
+      sdk.onFirstCall().resolves('26');
+      sdk.onSecondCall().resolves('27');
+      sdk.onThirdCall().resolves('26');
+
+      assert.strictEqual(await adb.isLockManagementSupported(), false);
+      adb.setDeviceId('newer');
+      assert.strictEqual(await adb.isLockManagementSupported(), true);
+      adb.setDeviceId('older');
+      assert.strictEqual(await adb.isLockManagementSupported(), false);
+    });
 
     it('does not cache a failed API lookup', async function () {
       const adb = new ADB();

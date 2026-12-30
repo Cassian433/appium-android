@@ -102,20 +102,10 @@ export async function cacheApk(this: ADB, apkPath: string, options: CachingOptio
   // Get current contents of the remote cache or create it for the first time
   try {
     const errorMarker = '_ERROR_';
-    let lsOutput: string | null = null;
-    if (this._areExtendedLsOptionsSupported === true || typeof this._areExtendedLsOptionsSupported !== 'boolean') {
-      // Constant shell expression (redirection and fallback), no client data: intentionally not quoted
-      lsOutput = await this.shell([`ls -t -1 ${REMOTE_CACHE_ROOT} 2>&1 || echo ${errorMarker}`], {quoteArgs: false});
-    }
-    if (typeof lsOutput !== 'string' || (lsOutput.includes(errorMarker) && !lsOutput.includes(REMOTE_CACHE_ROOT))) {
-      if (typeof this._areExtendedLsOptionsSupported !== 'boolean') {
-        log.debug('The current Android API does not support extended ls options. Defaulting to no-options call');
-      }
-      lsOutput = await this.shell([`ls ${REMOTE_CACHE_ROOT} 2>&1 || echo ${errorMarker}`], {quoteArgs: false});
-      this._areExtendedLsOptionsSupported = false;
-    } else {
-      this._areExtendedLsOptionsSupported = true;
-    }
+    // Constant shell expression (redirection and fallback), no client data: intentionally not quoted
+    const lsOutput = await this.shell([`ls -t -1 ${REMOTE_CACHE_ROOT} 2>&1 || echo ${errorMarker}`], {
+      quoteArgs: false,
+    });
     if (lsOutput.includes(errorMarker)) {
       throw new Error(lsOutput.substring(0, lsOutput.indexOf(errorMarker)));
     }
