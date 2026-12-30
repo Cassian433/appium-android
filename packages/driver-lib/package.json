@@ -1,6 +1,6 @@
 {
   "name": "appium-android-driver",
-  "version": "17.0.22",
+  "version": "17.0.23",
   "description": "Android UiAutomator and Chrome support for Appium",
   "keywords": [
     "android",

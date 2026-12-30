@@ -3,6 +3,13 @@
 All notable changes to this project will be documented in this file.
 See [Conventional Commits](https://conventionalcommits.org) for commit guidelines.
 
+## [17.0.23](https://github.com/appium/appium-android/compare/appium-android-driver@17.0.22...appium-android-driver@17.0.23) (2026-12-30)
+
+### Bug Fixes
+
+* **driver-lib:** apply the requested Wi-Fi and data state when airplane mode changes ([#301](https://github.com/appium/appium-android/issues/301)) ([31a3cb9](https://github.com/appium/appium-android/commit/31a3cb939d653d8bcb2334a9e0cc6d79143420ae))
+
+
 ## [17.0.22](https://github.com/appium/appium-android/compare/appium-android-driver@17.0.21...appium-android-driver@17.0.22) (2026-12-29)
 
 ### Bug Fixes
