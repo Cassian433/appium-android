@@ -170,6 +170,7 @@ export async function mobileGetConnectivity(
  * - Bit 1 (0b010) = Wi-Fi
  * - Bit 2 (0b100) = Data connection
  * @returns Promise that resolves to the current network connection state after the change.
+ * @throws {Error} If Wi-Fi is still off after enabling it together with airplane mode.
  */
 export async function setNetworkConnection(this: AndroidDriver, type: number): Promise<number> {
   this.log.info('Setting network connection');
@@ -180,10 +181,9 @@ export async function setNetworkConnection(this: AndroidDriver, type: number): P
 
   const currentState = await this.getNetworkConnection();
   const isAirplaneModeEnabled = (currentState & AIRPLANE_MODE_MASK) !== 0;
-  const isWiFiEnabled = (currentState & WIFI_MASK) !== 0;
-  const isDataEnabled = (currentState & DATA_MASK) !== 0;
+  const shouldChangeAirplaneMode = shouldEnableAirplaneMode !== isAirplaneModeEnabled;
 
-  if (shouldEnableAirplaneMode !== isAirplaneModeEnabled) {
+  if (shouldChangeAirplaneMode) {
     await this.adb.setAirplaneMode(shouldEnableAirplaneMode);
     if ((await this.adb.getApiLevel()) < 30) {
       await this.adb.broadcastAirplaneMode(shouldEnableAirplaneMode);
@@ -194,23 +194,32 @@ export async function setNetworkConnection(this: AndroidDriver, type: number): P
     );
   }
 
-  if (shouldEnableWifi === isWiFiEnabled && shouldEnableDataConnection === isDataEnabled) {
+  // The current state has no Wi-Fi and data bits in airplane mode
+  const isWiFiEnabled = isAirplaneModeEnabled ? await this.adb.isWifiOn() : (currentState & WIFI_MASK) !== 0;
+  // Changing airplane mode may change Wi-Fi, also after this command has read its state
+  const shouldChangeWifi = shouldChangeAirplaneMode || shouldEnableWifi !== isWiFiEnabled;
+  // When leaving airplane mode, isDataOn() can return a stale true on multi-SIM phones,
+  // so always enable data when requested and only check isDataOn() to decide about disabling
+  const shouldChangeDataConnection =
+    !shouldEnableAirplaneMode &&
+    (isAirplaneModeEnabled
+      ? shouldEnableDataConnection || (await this.adb.isDataOn())
+      : shouldEnableDataConnection !== ((currentState & DATA_MASK) !== 0));
+
+  if (!shouldChangeWifi && !shouldChangeDataConnection) {
     this.log.info('Not changing data connection/Wi-Fi states, since they are already set to expected values');
-    if (await this.adb.isAirplaneModeOn()) {
-      return AIRPLANE_MODE_MASK | currentState;
-    }
-    return ~AIRPLANE_MODE_MASK & currentState;
+    return currentState;
   }
 
-  if (shouldEnableWifi !== isWiFiEnabled) {
-    await this.setWifiState(shouldEnableWifi);
+  if (shouldChangeWifi) {
+    await ensureWifiState.call(this, shouldEnableWifi, shouldChangeAirplaneMode && shouldEnableAirplaneMode);
   } else {
     this.log.info(`Not changing Wi-Fi state, since it is already ${shouldEnableWifi ? 'enabled' : 'disabled'}`);
   }
 
   if (shouldEnableAirplaneMode) {
     this.log.info('Not changing data connection state, because airplane mode is enabled');
-  } else if (shouldEnableDataConnection === isDataEnabled) {
+  } else if (!shouldChangeDataConnection) {
     this.log.info(
       `Not changing data connection state, since it is already ` +
         `${shouldEnableDataConnection ? 'enabled' : 'disabled'}`,
