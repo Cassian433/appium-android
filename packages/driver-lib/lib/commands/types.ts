@@ -694,7 +694,10 @@ export interface ScreenRecordingProperties {
   bitRate?: string | number;
   bugReport?: boolean;
   records: string[];
-  /** The chunk which is still starting. It is added to `records` as soon as its file is found. */
+  /**
+   * The chunk which is still starting. It is added to `records` as soon as its file is found.
+   * It stays here if the start fails, because its file might still appear on the device.
+   */
   startingRecord?: string;
   /** Settles when the start of the latest chunk has succeeded or failed. It never rejects. */
   chunkStart?: Promise<void>;
