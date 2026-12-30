@@ -47,6 +47,7 @@ export async function startRecordingScreen(
   this: AndroidDriver,
   options: StartScreenRecordingOpts = {},
 ): Promise<string> {
+  const {sessionId} = this;
   await verifyScreenRecordIsSupported(this.adb, this.isEmulator());
 
   let previousRecording = '';
@@ -58,7 +59,7 @@ export async function startRecordingScreen(
     }
   }
   try {
-    await startNewRecording.call(this, options);
+    await startNewRecording.call(this, options, sessionId);
   } catch (err) {
     if (previousRecording) {
       this.log.warn('The previous screen recording was discarded because the new recording failed to start.');
@@ -68,9 +69,15 @@ export async function startRecordingScreen(
   return previousRecording;
 }
 
-async function startNewRecording(this: AndroidDriver, options: StartScreenRecordingOpts): Promise<void> {
+async function startNewRecording(
+  this: AndroidDriver,
+  options: StartScreenRecordingOpts,
+  sessionId: string | null,
+): Promise<void> {
   const {videoSize, timeLimit = DEFAULT_RECORDING_TIME_SEC, bugReport, bitRate} = options;
 
+  // The next session may be recording the same device already
+  verifySessionIsActive.bind(this)(sessionId);
   if (await terminateBackgroundScreenRecording(this.adb, true)) {
     this.log.warn(
       `There were some ${SCREENRECORD_BINARY} process leftovers running ` +
@@ -89,6 +96,8 @@ async function startNewRecording(this: AndroidDriver, options: StartScreenRecord
     );
   }
 
+  // Nobody would be able to stop the new recording
+  verifySessionIsActive.bind(this)(sessionId);
   const recordingProps: ScreenRecordingProperties = {
     timer: new timing.Timer().start(),
     videoSize,
@@ -105,7 +114,9 @@ async function startNewRecording(this: AndroidDriver, options: StartScreenRecord
     await scheduleScreenRecord.bind(this)(recordingProps);
   } catch (err) {
     // Otherwise each following start or stop call would fail because there are no records to fetch
-    this._screenRecordingProperties = undefined;
+    if (this._screenRecordingProperties === recordingProps) {
+      this._screenRecordingProperties = undefined;
+    }
     throw err;
   }
 }
@@ -130,25 +141,110 @@ export async function stopRecordingScreen(this: AndroidDriver, options: StopScre
   await verifyScreenRecordIsSupported(this.adb, this.isEmulator());
 
   const props = this._screenRecordingProperties;
-  if (props) {
-    props.stopped = true;
-  }
-
-  try {
-    await terminateBackgroundScreenRecording(this.adb, false);
-  } catch (err) {
-    this.log.warn((err as Error).message);
-    if (props) {
-      this.log.warn('The resulting video might be corrupted');
-    }
-  }
-
   if (!props) {
+    await interruptScreenRecording.bind(this)();
     this.log.info(`Screen recording has not been previously started by Appium. There is nothing to stop`);
     return '';
   }
 
-  if (props?.recordingProcess?.isRunning) {
+  const finishRetrieval = beginRetrieval.bind(this)(props);
+  let result: string;
+  try {
+    await stopActiveRecording.bind(this)(props);
+    try {
+      result = await deliverRecording.bind(this)(props.records, options, finishRetrieval);
+    } catch (err) {
+      // The session may have ended, or another call may have delivered the recording
+      if (!props.isDiscarded) {
+        await keepUndeliveredRecording.bind(this)(props);
+      }
+      throw err;
+    }
+  } finally {
+    await finishRetrieval();
+  }
+  if (this._screenRecordingProperties === props) {
+    await discardScreenRecording.bind(this)();
+  }
+  return result;
+}
+
+/**
+ * Stops the current recording and deletes its files from the device. Failures are only logged.
+ * If `stopRecordingScreen` is still pulling the files, then it deletes them as soon as it is done,
+ * unless the session is being shut down unexpectedly.
+ */
+export async function discardScreenRecording(this: AndroidDriver): Promise<void> {
+  const props = this._screenRecordingProperties;
+  this._screenRecordingProperties = undefined;
+  if (!props) {
+    return;
+  }
+  // This also prevents the next chunk from being scheduled
+  props.stopped = true;
+  props.isDiscarded = true;
+  if (this.shutdownUnexpectedly) {
+    // The client has already got an error from the calls that still pull the files
+    props.retrievals?.clear();
+  }
+  if (isAbandoned(props)) {
+    await deleteRecording.bind(this)(props, true);
+  }
+}
+
+// #region Internal helpers
+
+function verifySessionIsActive(this: AndroidDriver, sessionId: string | null): void {
+  if (this.sessionId !== sessionId) {
+    throw new Error('The screen recording was not started because the session has ended');
+  }
+}
+
+/**
+ * Keeps the files on the device until the returned function is called, even if the session ends meanwhile.
+ */
+function beginRetrieval(this: AndroidDriver, props: ScreenRecordingProperties): () => Promise<void> {
+  const retrieval = Symbol('retrieval');
+  const retrievals = (props.retrievals ??= new Set());
+  retrievals.add(retrieval);
+  return async () => {
+    if (retrievals.delete(retrieval) && isAbandoned(props)) {
+      // Another session may be recording the same device by now
+      await deleteRecording.bind(this)(props, false);
+    }
+  };
+}
+
+function isAbandoned({isDiscarded, retrievals}: ScreenRecordingProperties): boolean {
+  return !!isDiscarded && !retrievals?.size;
+}
+
+async function deleteRecording(
+  this: AndroidDriver,
+  {recordingProcess, records, startingRecord}: ScreenRecordingProperties,
+  shouldTerminateAll: boolean,
+): Promise<void> {
+  if (recordingProcess?.isRunning) {
+    await stopRecordingProcess.bind(this)(recordingProcess, shouldTerminateAll);
+  }
+  const files = startingRecord ? [...records, startingRecord] : records;
+  if (files.length === 0) {
+    return;
+  }
+  try {
+    await this.adb.shell(['rm', '-f', ...files]);
+  } catch (err) {
+    this.log.warn(`Cannot delete the screen recording from the device: ${(err as Error).message}`);
+  }
+}
+
+async function stopActiveRecording(this: AndroidDriver, props: ScreenRecordingProperties): Promise<void> {
+  props.stopped = true;
+  if (!(await interruptScreenRecording.bind(this)())) {
+    this.log.warn('The resulting video might be corrupted');
+  }
+
+  if (props.recordingProcess?.isRunning) {
     try {
       await props.recordingProcess.stop('SIGINT', PROCESS_SHUTDOWN_TIMEOUT);
     } catch {
@@ -163,49 +259,23 @@ export async function stopRecordingScreen(this: AndroidDriver, options: StopScre
         `Are you sure the ${SCREENRECORD_BINARY} utility works as expected?`,
     );
   }
-
-  let result: string;
-  try {
-    result = await deliverRecording.bind(this)(props.records, options);
-  } catch (err) {
-    await keepUndeliveredRecording.bind(this)(props);
-    throw err;
-  }
-  await discardScreenRecording.bind(this)();
-  return result;
 }
 
-/**
- * Stops the current recording and deletes its files from the device. Failures are only logged.
- */
-export async function discardScreenRecording(this: AndroidDriver): Promise<void> {
-  const props = this._screenRecordingProperties;
-  this._screenRecordingProperties = undefined;
-  if (!props) {
-    return;
-  }
-  // This also prevents the next chunk from being scheduled
-  props.stopped = true;
-  if (props.recordingProcess?.isRunning) {
-    await stopRecordingProcess.bind(this)(props.recordingProcess, true);
-  }
-  const {records} = props;
-  if (records.length === 0) {
-    return;
-  }
+async function interruptScreenRecording(this: AndroidDriver): Promise<boolean> {
   try {
-    await this.adb.shell(['rm', '-f', ...records]);
+    await terminateBackgroundScreenRecording(this.adb, false);
+    return true;
   } catch (err) {
-    this.log.warn(`Cannot delete the screen recording from the device: ${(err as Error).message}`);
+    this.log.warn((err as Error).message);
+    return false;
   }
 }
-
-// #region Internal helpers
 
 async function deliverRecording(
   this: AndroidDriver,
   records: string[],
   options: StopScreenRecordingOpts,
+  onPulled: () => Promise<void>,
 ): Promise<string> {
   const tmpRoot = await tempDir.openDir();
   try {
@@ -215,6 +285,7 @@ async function deliverRecording(
       localRecords.push(relativePath);
       await this.adb.pull(pathOnDevice, relativePath, {timeout: ADB_PULL_TIMEOUT});
     }
+    await onPulled();
     let resultFilePath = localRecords.at(-1) as string;
     if (localRecords.length > 1) {
       this.log.info(`Got ${localRecords.length} screen recordings. Trying to merge them`);
@@ -244,6 +315,9 @@ async function deliverRecording(
 async function keepUndeliveredRecording(this: AndroidDriver, props: ScreenRecordingProperties): Promise<void> {
   const {records} = props;
   const missing = await listMissingFiles.bind(this)(records);
+  if (this._screenRecordingProperties !== props) {
+    return;
+  }
   if (missing.length) {
     this.log.warn(`These screen recording chunks are missing on the device: ${missing.join(', ')}`);
     // A chunk that is still starting adds itself to the same array
@@ -347,16 +421,19 @@ async function scheduleScreenRecord(
   });
 
   recordingProperties.recordingProcess = recordingProc;
+  recordingProperties.startingRecord = pathOnDevice;
   try {
     await recordingProc.start(0);
-    await waitForRecordFile(this.adb, pathOnDevice, () => hasFailed);
+    await waitForRecordFile(this.adb, pathOnDevice, () => hasFailed || isAbandoned(recordingProperties));
   } catch (err) {
     // This also prevents the next chunk from being scheduled
     recordingProperties.stopped = true;
-    // Only the first chunk is known to have no other recordings running on the device
-    const shouldTerminateAll = util.isEmpty(records);
+    // Only the first chunk is known to have no other recordings running on the device, until it is discarded
+    const shouldTerminateAll = util.isEmpty(records) && !recordingProperties.isDiscarded;
     await cleanUpFailedChunk.bind(this)(recordingProc, pathOnDevice, shouldTerminateAll);
     throw err;
+  } finally {
+    recordingProperties.startingRecord = undefined;
   }
 
   records.push(pathOnDevice);
@@ -388,8 +465,10 @@ function scheduleNextChunk(this: AndroidDriver, recordingProperties: ScreenRecor
     try {
       await scheduleScreenRecord.bind(this)(recordingProperties);
     } catch (e) {
-      this.log.error((e as Error).stack);
       recordingProperties.stopped = true;
+      if (!isAbandoned(recordingProperties)) {
+        this.log.error((e as Error).stack);
+      }
     }
   })();
 }

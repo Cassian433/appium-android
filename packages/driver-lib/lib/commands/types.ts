@@ -694,8 +694,14 @@ export interface ScreenRecordingProperties {
   bitRate?: string | number;
   bugReport?: boolean;
   records: string[];
+  /** The chunk which is still starting. It is added to `records` as soon as its file is found. */
+  startingRecord?: string;
   recordingProcess: SubProcess | null;
   stopped: boolean;
   /** The recording was stopped, but not delivered, so its files were kept on the device. */
   isUndelivered?: boolean;
+  /** The `stopRecordingScreen` calls which still need the files on the device. */
+  retrievals?: Set<symbol>;
+  /** The files must be deleted as soon as there are no `retrievals`. */
+  isDiscarded?: boolean;
 }

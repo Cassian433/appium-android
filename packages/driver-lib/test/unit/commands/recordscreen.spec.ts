@@ -310,6 +310,10 @@ describe('recording the screen', {timeout: 60000}, function () {
         deviceFiles.add(firstChunk);
       });
 
+      function toBase64(...chunks: string[]): string {
+        return Buffer.from(chunks.join('')).toString('base64');
+      }
+
       async function startSecondChunk(): Promise<string> {
         processes[0].end();
         await setImmediate();
@@ -425,15 +429,98 @@ describe('recording the screen', {timeout: 60000}, function () {
         assert.equal(processes.length, 2);
       });
 
+      it('should not delete the chunks while another call still pulls them', async function () {
+        const secondChunk = await startSecondChunk();
+        const firstPull = Promise.withResolvers<void>();
+        const firstPullStarted = Promise.withResolvers<void>();
+        pull.onFirstCall().callsFake(async (src, dst) => {
+          firstPullStarted.resolve();
+          await firstPull.promise;
+          await support.fs.writeFile(dst, src);
+        });
+        const slow = driver.stopRecordingScreen();
+        await firstPullStarted.promise;
+        const expected = toBase64(firstChunk, secondChunk);
+        assert.equal(await driver.stopRecordingScreen(), expected);
+        assert.deepEqual([...deviceFiles], [firstChunk, secondChunk]);
+
+        firstPull.resolve();
+        assert.equal(await slow, expected);
+        assert.equal(deviceFiles.size, 0);
+      });
+
+      it('should not discard a recording that is started during the upload of the previous one', async function () {
+        const uploading = Promise.withResolvers<void>();
+        const uploadStarted = Promise.withResolvers<void>();
+        upload.callsFake(async () => {
+          uploadStarted.resolve();
+          await uploading.promise;
+        });
+        const stopped = driver.stopRecordingScreen(options);
+        await uploadStarted.promise;
+        await driver.startRecordingScreen({forceRestart: true});
+        const nextRecording = driver._screenRecordingProperties;
+        uploading.resolve();
+        await stopped;
+
+        assert.ok(nextRecording);
+        assert.equal(driver._screenRecordingProperties, nextRecording);
+        assert.equal(processes[1].isRunning, true);
+      });
+
+      it('should not affect a new recording if a failed stop of the previous one ends later', async function () {
+        const fileCheck = Promise.withResolvers<string>();
+        const fileCheckStarted = Promise.withResolvers<void>();
+        const checkFiles = shell.withArgs(sinon.match.array.startsWith(['sh', '-c']));
+        checkFiles.resolves(firstChunk);
+        checkFiles.onFirstCall().callsFake(async () => {
+          fileCheckStarted.resolve();
+          return await fileCheck.promise;
+        });
+        deviceFiles.clear();
+        const slow = assert.rejects(driver.stopRecordingScreen(), /does not exist/);
+        await fileCheckStarted.promise;
+        await assert.rejects(driver.stopRecordingScreen());
+        await driver.startRecordingScreen({forceRestart: true});
+        const nextRecording = driver._screenRecordingProperties;
+        fileCheck.resolve(firstChunk);
+        await slow;
+
+        assert.ok(nextRecording);
+        assert.equal(driver._screenRecordingProperties, nextRecording);
+      });
+
+      it('should not affect a new recording if the start it has replaced fails later', async function () {
+        const fileCheck = Promise.withResolvers<boolean>();
+        fileExists.onSecondCall().returns(fileCheck.promise);
+        const replaced = assert.rejects(driver.startRecordingScreen({forceRestart: true}));
+        await setImmediate();
+        processes[1].die();
+        await driver.startRecordingScreen({forceRestart: true});
+        const nextRecording = driver._screenRecordingProperties;
+        getProcessIds.resetHistory();
+        fileCheck.resolve(true);
+        await replaced;
+
+        assert.ok(nextRecording);
+        assert.equal(driver._screenRecordingProperties, nextRecording);
+        assert.equal(processes[2].isRunning, true);
+        sinon.assert.notCalled(getProcessIds);
+      });
+
       describe('when the session ends', function () {
         beforeEach(function () {
           sandbox.stub(adb, 'stopLogcat').resolves();
           getProcessIds.callsFake(async () => (processes.some((proc) => proc.isOnDevice) ? [42] : []));
+          endOnKill('die');
+        });
+
+        function endOnKill(event: 'end' | 'die'): void {
           shell.withArgs(sinon.match.array.startsWith(['kill'])).callsFake(async () => {
-            processes.filter((proc) => proc.isOnDevice).forEach((proc) => proc.die());
+            processes.filter((proc) => proc.isOnDevice).forEach((proc) => proc[event]());
             return '';
           });
-        });
+        }
 
         it('should delete a kept recording', async function () {
           upload.rejects(uploadError);
@@ -465,18 +552,270 @@ describe('recording the screen', {timeout: 60000}, function () {
           assert.equal(deviceFiles.size, 0);
         });
 
-        it('should delete a chunk whose file check is still pending', async function () {
+        for (const exit of ['end', 'die'] as const) {
+          it(`should delete a chunk whose file check is still pending if its process emits '${exit}'`, async function () {
+            endOnKill(exit);
+            const fileCheck = Promise.withResolvers<boolean>();
+            fileExists.onSecondCall().returns(fileCheck.promise);
+            await startSecondChunk();
+            await driver.deleteSession();
+            assert.equal(deviceFiles.size, 0);
+
+            fileCheck.resolve(true);
+            await setImmediate();
+            assert.equal(processes[1].isRunning, false);
+            assert.equal(processes.length, 2);
+          });
+        }
+
+        it('should delete a chunk whose file appears after the session has ended', async function () {
+          endOnKill('end');
+          const logError = sandbox.stub(driver.log, 'error');
           const fileCheck = Promise.withResolvers<boolean>();
           fileExists.onSecondCall().returns(fileCheck.promise);
-          await startSecondChunk();
+          const secondChunk = await startSecondChunk();
+          deviceFiles.delete(secondChunk);
           await driver.deleteSession();
 
+          deviceFiles.add(secondChunk);
           fileCheck.resolve(true);
           await setImmediate();
           assert.equal(deviceFiles.size, 0);
-          assert.equal(processes[1].isRunning, false);
-          processes[1].end();
-          assert.equal(processes.length, 2);
+          sinon.assert.notCalled(logError);
+        });
+
+        describe('while the recording is being retrieved', function () {
+          let firstPull: PromiseWithResolvers<void>;
+          let firstPullStarted: PromiseWithResolvers<void>;
+
+          beforeEach(function () {
+            firstPull = Promise.withResolvers();
+            firstPullStarted = Promise.withResolvers();
+            pull.onFirstCall().callsFake(async (src, dst) => {
+              firstPullStarted.resolve();
+              await firstPull.promise;
+              assert.ok(deviceFiles.has(src), `${src} does not exist`);
+              await support.fs.writeFile(dst, src);
+            });
+          });
+
+          it('should let the running call pull all chunks and delete them', async function () {
+            const secondChunk = await startSecondChunk();
+            const stopped = driver.stopRecordingScreen();
+            await firstPullStarted.promise;
+            await driver.deleteSession();
+            assert.deepEqual([...deviceFiles], [firstChunk, secondChunk]);
+
+            firstPull.resolve();
+            assert.equal(await stopped, toBase64(firstChunk, secondChunk));
+            assert.equal(deviceFiles.size, 0);
+            sinon.assert.calledTwice(pull);
+          });
+
+          it('should pull a chunk whose file is found after the session has ended', async function () {
+            const fileCheck = Promise.withResolvers<boolean>();
+            fileExists.onSecondCall().returns(fileCheck.promise);
+            endOnKill('end');
+            const secondChunk = await startSecondChunk();
+            const stopped = driver.stopRecordingScreen();
+            await firstPullStarted.promise;
+            await driver.deleteSession();
+
+            fileCheck.resolve(true);
+            await setImmediate();
+            firstPull.resolve();
+            assert.equal(await stopped, toBase64(firstChunk, secondChunk));
+            assert.equal(deviceFiles.size, 0);
+          });
+
+          it('should delete the chunks at once if the session is shut down unexpectedly', async function () {
+            driver.sessionId = 'session';
+            await startSecondChunk();
+            const stopped = assert.rejects(driver.stopRecordingScreen(), /does not exist/);
+            await firstPullStarted.promise;
+            await driver.startUnexpectedShutdown();
+            assert.equal(deviceFiles.size, 0);
+
+            firstPull.resolve();
+            await stopped;
+          });
+
+          it('should not kill the recorder while it is being stopped', async function () {
+            const killStarted = Promise.withResolvers<void>();
+            const killed = Promise.withResolvers<void>();
+            const signals: string[] = [];
+            shell.withArgs(sinon.match.array.startsWith(['kill'])).callsFake(async ([, signal]) => {
+              signals.push(signal);
+              killStarted.resolve();
+              await killed.promise;
+              processes.filter((proc) => proc.isOnDevice).forEach((proc) => proc.die());
+              return '';
+            });
+            firstPull.resolve();
+            const stopped = driver.stopRecordingScreen();
+            await killStarted.promise;
+            const deleted = driver.deleteSession();
+            await setImmediate();
+            killed.resolve();
+            await Promise.allSettled([stopped, deleted]);
+
+            assert.deepEqual(signals, ['-2']);
+            assert.equal(await stopped, toBase64(firstChunk));
+            assert.equal(deviceFiles.size, 0);
+          });
+
+          it('should not kill other recorders if the recording cannot be stopped', async function () {
+            const killStarted = Promise.withResolvers<void>();
+            const killed = Promise.withResolvers<void>();
+            const signals: string[] = [];
+            shell.withArgs(sinon.match.array.startsWith(['kill'])).callsFake(async ([, signal]) => {
+              signals.push(signal);
+              killStarted.resolve();
+              await killed.promise;
+            });
+            sandbox.stub(processes[0], 'stop').rejects(new Error('timed out'));
+            const stopped = assert.rejects(driver.stopRecordingScreen(), /Unable to stop screen recording/);
+            await killStarted.promise;
+            const deleted = driver.deleteSession();
+            await setImmediate();
+            killed.reject(new Error('device offline'));
+
+            await stopped;
+            await deleted;
+            assert.deepEqual(signals, ['-2']);
+            assert.equal(deviceFiles.size, 0);
+          });
+
+          it('should delete the chunks if they cannot be pulled', async function () {
+            const pullError = new Error('connection lost');
+            const stopped = assert.rejects(driver.stopRecordingScreen(), (err) => err === pullError);
+            await firstPullStarted.promise;
+            await driver.deleteSession();
+            assert.deepEqual([...deviceFiles], [firstChunk]);
+            shell.resetHistory();
+            firstPull.reject(pullError);
+
+            await stopped;
+            sinon.assert.calledOnceWithExactly(shell, ['rm', '-f', firstChunk]);
+            assert.equal(deviceFiles.size, 0);
+            assert.equal(driver._screenRecordingProperties, undefined);
+            sinon.assert.neverCalledWith(warn, sinon.match(/kept on the device/));
+          });
+
+          for (const step of ['pulled', 'uploaded']) {
+            it(`should not start another recording if the previous one was being ${step}`, async function () {
+              const uploading = Promise.withResolvers<void>();
+              const uploadStarted = Promise.withResolvers<void>();
+              upload.callsFake(async () => {
+                uploadStarted.resolve();
+                await uploading.promise;
+              });
+              driver.sessionId = 'session';
+              await startSecondChunk();
+              const started = assert.rejects(driver.startRecordingScreen(options), /session has ended/);
+              await firstPullStarted.promise;
+              if (step === 'uploaded') {
+                firstPull.resolve();
+                await uploadStarted.promise;
+              }
+              await driver.deleteSession();
+              const nextSessionRecorder = new FakeScreenRecord();
+              await nextSessionRecorder.start();
+              processes.push(nextSessionRecorder);
+              firstPull.resolve();
+              uploading.resolve();
+
+              await started;
+              assert.equal(processes.length, 3);
+              assert.equal(nextSessionRecorder.isRunning, true);
+              assert.equal(driver._screenRecordingProperties, undefined);
+              assert.equal(deviceFiles.size, 0);
+            });
+          }
+
+          it('should not start another recording if the session ends while the leftovers are being killed', async function () {
+            const killStarted = Promise.withResolvers<void>();
+            const killed = Promise.withResolvers<void>();
+            shell.withArgs(sinon.match.array.startsWith(['kill', '-15'])).callsFake(async () => {
+              killStarted.resolve();
+              await killed.promise;
+              processes.filter((proc) => proc.isOnDevice).forEach((proc) => proc.die());
+              return '';
+            });
+            driver.sessionId = 'session';
+            const started = assert.rejects(driver.startRecordingScreen({forceRestart: true}), /session has ended/);
+            await killStarted.promise;
+            const deleted = driver.deleteSession();
+            await setImmediate();
+            killed.resolve();
+
+            await started;
+            await deleted;
+            assert.equal(processes.length, 1);
+            assert.equal(deviceFiles.size, 0);
+          });
+
+          it('should not kill the next recorder if the first chunk does not start', async function () {
+            const fileCheck = Promise.withResolvers<boolean>();
+            fileExists.onSecondCall().returns(fileCheck.promise);
+            const started = assert.rejects(driver.startRecordingScreen({forceRestart: true}));
+            await setImmediate();
+            const kill = Promise.withResolvers<void>();
+            const killStarted = Promise.withResolvers<void>();
+            shell.withArgs(sinon.match.array.startsWith(['kill', '-2'])).callsFake(async () => {
+              killStarted.resolve();
+              await kill.promise;
+            });
+            const stopped = assert.rejects(driver.stopRecordingScreen());
+            await killStarted.promise;
+            await driver.deleteSession();
+            shell.resetHistory();
+
+            fileCheck.reject(new Error('device offline'));
+            await started;
+            sinon.assert.neverCalledWith(shell, sinon.match.array.startsWith(['kill', '-15']));
+            kill.reject(new Error('device offline'));
+            await stopped;
+          });
+
+          it('should not report the recording as kept if the session ends during the file check', async function () {
+            const fileCheck = Promise.withResolvers<string>();
+            const fileCheckStarted = Promise.withResolvers<void>();
+            shell.withArgs(sinon.match.array.startsWith(['sh', '-c'])).callsFake(async () => {
+              fileCheckStarted.resolve();
+              return await fileCheck.promise;
+            });
+            const pullError = new Error('connection lost');
+            const stopped = assert.rejects(driver.stopRecordingScreen(), (err) => err === pullError);
+            await firstPullStarted.promise;
+            firstPull.reject(pullError);
+            await fileCheckStarted.promise;
+            await driver.deleteSession();
+            fileCheck.resolve('');
+
+            await stopped;
+            assert.equal(deviceFiles.size, 0);
+            sinon.assert.neverCalledWith(warn, sinon.match(/kept on the device/));
+          });
+
+          it('should delete the chunks before they are uploaded', async function () {
+            const uploading = Promise.withResolvers<void>();
+            const uploadStarted = Promise.withResolvers<void>();
+            upload.callsFake(async () => {
+              uploadStarted.resolve();
+              await uploading.promise;
+            });
+            const stopped = driver.stopRecordingScreen(options);
+            await firstPullStarted.promise;
+            await driver.deleteSession();
+            firstPull.resolve();
+            await uploadStarted.promise;
+            assert.equal(deviceFiles.size, 0);
+
+            uploading.reject(uploadError);
+            await assert.rejects(stopped, (err) => err === uploadError);
+            assert.equal(driver._screenRecordingProperties, undefined);
+          });
         });
       });
     });
