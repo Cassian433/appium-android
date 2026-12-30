@@ -3,6 +3,13 @@
 All notable changes to this project will be documented in this file.
 See [Conventional Commits](https://conventionalcommits.org) for commit guidelines.
 
+## [18.0.11](https://github.com/appium/appium-android/compare/appium-adb@18.0.10...appium-adb@18.0.11) (2026-12-30)
+
+### Bug Fixes
+
+* **adb:** refresh the API level when switching devices ([#289](https://github.com/appium/appium-android/issues/289)) ([f3309ed](https://github.com/appium/appium-android/commit/f3309edd9692513daee0d2bc9caff33458981560))
+
+
 ## [18.0.10](https://github.com/appium/appium-android/compare/appium-adb@18.0.9...appium-adb@18.0.10) (2026-12-29)
 
 ### Bug Fixes
