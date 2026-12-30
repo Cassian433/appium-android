@@ -696,12 +696,14 @@ export interface ScreenRecordingProperties {
   records: string[];
   /** The chunk which is still starting. It is added to `records` as soon as its file is found. */
   startingRecord?: string;
+  /** Settles when the start of the latest chunk has succeeded or failed. It never rejects. */
+  chunkStart?: Promise<void>;
   recordingProcess: SubProcess | null;
   stopped: boolean;
   /** The recording was stopped, but not delivered, so its files were kept on the device. */
   isUndelivered?: boolean;
-  /** The `stopRecordingScreen` calls which still need the files on the device. */
-  retrievals?: Set<symbol>;
+  /** One item per `stopRecordingScreen` call that needs the files. It settles when the recorder is stopped. */
+  retrievals?: Set<Promise<void>>;
   /** The files must be deleted as soon as there are no `retrievals`. */
   isDiscarded?: boolean;
 }

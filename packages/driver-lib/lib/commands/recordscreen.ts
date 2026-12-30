@@ -147,12 +147,13 @@ export async function stopRecordingScreen(this: AndroidDriver, options: StopScre
     return '';
   }
 
-  const finishRetrieval = beginRetrieval.bind(this)(props);
+  const recorderStop = stopActiveRecording.bind(this)(props);
+  const finishRetrieval = beginRetrieval.bind(this)(props, recorderStop);
   let result: string;
   try {
-    await stopActiveRecording.bind(this)(props);
+    await recorderStop;
     try {
-      result = await deliverRecording.bind(this)(props.records, options, finishRetrieval);
+      result = await deliverRecording.bind(this)(props, options, finishRetrieval);
     } catch (err) {
       // The session may have ended, or another call may have delivered the recording
       if (!props.isDiscarded) {
@@ -175,20 +176,22 @@ export async function stopRecordingScreen(this: AndroidDriver, options: StopScre
  * unless the session is being shut down unexpectedly.
  */
 export async function discardScreenRecording(this: AndroidDriver): Promise<void> {
-  const props = this._screenRecordingProperties;
+  const {_screenRecordingProperties: props, shutdownUnexpectedly} = this;
   this._screenRecordingProperties = undefined;
   if (!props) {
     return;
   }
   // This also prevents the next chunk from being scheduled
   props.stopped = true;
+  // The recorder must not outlive the session, unlike the calls that pull its files
+  await Promise.allSettled(props.retrievals ?? []);
   props.isDiscarded = true;
-  if (this.shutdownUnexpectedly) {
+  if (shutdownUnexpectedly) {
     // The client has already got an error from the calls that still pull the files
     props.retrievals?.clear();
   }
   if (isAbandoned(props)) {
-    await deleteRecording.bind(this)(props, true);
+    await deleteRecording.bind(this)(props);
   }
 }
 
@@ -203,14 +206,16 @@ function verifySessionIsActive(this: AndroidDriver, sessionId: string | null): v
 /**
  * Keeps the files on the device until the returned function is called, even if the session ends meanwhile.
  */
-function beginRetrieval(this: AndroidDriver, props: ScreenRecordingProperties): () => Promise<void> {
-  const retrieval = Symbol('retrieval');
+function beginRetrieval(
+  this: AndroidDriver,
+  props: ScreenRecordingProperties,
+  recorderStop: Promise<void>,
+): () => Promise<void> {
   const retrievals = (props.retrievals ??= new Set());
-  retrievals.add(retrieval);
+  retrievals.add(recorderStop);
   return async () => {
-    if (retrievals.delete(retrieval) && isAbandoned(props)) {
-      // Another session may be recording the same device by now
-      await deleteRecording.bind(this)(props, false);
+    if (retrievals.delete(recorderStop) && isAbandoned(props)) {
+      await deleteRecording.bind(this)(props);
     }
   };
 }
@@ -222,10 +227,9 @@ function isAbandoned({isDiscarded, retrievals}: ScreenRecordingProperties): bool
 async function deleteRecording(
   this: AndroidDriver,
   {recordingProcess, records, startingRecord}: ScreenRecordingProperties,
-  shouldTerminateAll: boolean,
 ): Promise<void> {
   if (recordingProcess?.isRunning) {
-    await stopRecordingProcess.bind(this)(recordingProcess, shouldTerminateAll);
+    await stopRecordingProcess.bind(this)(recordingProcess, true);
   }
   const files = startingRecord ? [...records, startingRecord] : records;
   if (files.length === 0) {
@@ -273,7 +277,7 @@ async function interruptScreenRecording(this: AndroidDriver): Promise<boolean> {
 
 async function deliverRecording(
   this: AndroidDriver,
-  records: string[],
+  {records, chunkStart}: ScreenRecordingProperties,
   options: StopScreenRecordingOpts,
   onPulled: () => Promise<void>,
 ): Promise<string> {
@@ -284,6 +288,10 @@ async function deliverRecording(
       const relativePath = path.resolve(tmpRoot, path.posix.basename(pathOnDevice));
       localRecords.push(relativePath);
       await this.adb.pull(pathOnDevice, relativePath, {timeout: ADB_PULL_TIMEOUT});
+      // The last chunk may still be starting. It is added to the records as soon as its file is found
+      if (localRecords.length === records.length) {
+        await chunkStart;
+      }
     }
     await onPulled();
     let resultFilePath = localRecords.at(-1) as string;
@@ -429,7 +437,7 @@ async function scheduleScreenRecord(
     // This also prevents the next chunk from being scheduled
     recordingProperties.stopped = true;
     // Only the first chunk is known to have no other recordings running on the device, until it is discarded
-    const shouldTerminateAll = util.isEmpty(records) && !recordingProperties.isDiscarded;
+    const shouldTerminateAll = util.isEmpty(records) && this._screenRecordingProperties === recordingProperties;
     await cleanUpFailedChunk.bind(this)(recordingProc, pathOnDevice, shouldTerminateAll);
     throw err;
   } finally {
@@ -461,7 +469,7 @@ function scheduleNextChunk(this: AndroidDriver, recordingProperties: ScreenRecor
     `Starting the next ${resolveChunkTimeLimit(recordingProperties.currentTimeLimit)}s-chunk ` +
       `of screen recording in order to achieve ${timeLimitInt}s total duration`,
   );
-  void (async () => {
+  recordingProperties.chunkStart = (async () => {
     try {
       await scheduleScreenRecord.bind(this)(recordingProperties);
     } catch (e) {

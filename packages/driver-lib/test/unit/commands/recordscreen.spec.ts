@@ -377,8 +377,9 @@ describe('recording the screen', {timeout: 60000}, function () {
         const fileCheck = Promise.withResolvers<boolean>();
         fileExists.onSecondCall().returns(fileCheck.promise);
         const secondChunk = await startSecondChunk();
-        upload.onFirstCall().rejects(uploadError);
-        await assert.rejects(driver.stopRecordingScreen(options), (err) => err === uploadError);
+        const pullError = new Error('connection lost');
+        pull.onFirstCall().rejects(pullError);
+        await assert.rejects(driver.stopRecordingScreen(options), (err) => err === pullError);
 
         fileCheck.resolve(true);
         await setImmediate();
@@ -587,15 +588,18 @@ describe('recording the screen', {timeout: 60000}, function () {
         describe('while the recording is being retrieved', function () {
           let firstPull: PromiseWithResolvers<void>;
           let firstPullStarted: PromiseWithResolvers<void>;
+          let firstPullFinished: PromiseWithResolvers<void>;
 
           beforeEach(function () {
             firstPull = Promise.withResolvers();
+            firstPullFinished = Promise.withResolvers();
             firstPullStarted = Promise.withResolvers();
             pull.onFirstCall().callsFake(async (src, dst) => {
               firstPullStarted.resolve();
               await firstPull.promise;
               assert.ok(deviceFiles.has(src), `${src} does not exist`);
               await support.fs.writeFile(dst, src);
+              firstPullFinished.resolve();
             });
           });
 
@@ -628,12 +632,70 @@ describe('recording the screen', {timeout: 60000}, function () {
             assert.equal(deviceFiles.size, 0);
           });
 
+          it('should pull a chunk whose file is found after the other chunks have been pulled', async function () {
+            const fileCheck = Promise.withResolvers<boolean>();
+            fileExists.onSecondCall().returns(fileCheck.promise);
+            endOnKill('end');
+            const secondChunk = await startSecondChunk();
+            const stopped = driver.stopRecordingScreen();
+            await firstPullStarted.promise;
+            await driver.deleteSession();
+            firstPull.resolve();
+            await firstPullFinished.promise;
+            await setImmediate();
+            assert.deepEqual([...deviceFiles], [firstChunk, secondChunk]);
+
+            fileCheck.resolve(true);
+            assert.equal(await stopped, toBase64(firstChunk, secondChunk));
+            assert.equal(deviceFiles.size, 0);
+          });
+
+          it('should wait until the recorder is stopped, but not until the chunks are pulled', async function () {
+            const lookup = Promise.withResolvers<number[]>();
+            getProcessIds.onFirstCall().returns(lookup.promise);
+            getProcessIds.resetHistory();
+            const stopped = driver.stopRecordingScreen();
+            let isSessionDeleted = false;
+            const deleted = (async () => {
+              await driver.deleteSession();
+              isSessionDeleted = true;
+            })();
+            await setImmediate();
+            assert.equal(isSessionDeleted, false);
+
+            lookup.resolve([42]);
+            await deleted;
+            assert.equal(processes[0].isOnDevice, false);
+            assert.deepEqual([...deviceFiles], [firstChunk]);
+
+            firstPull.resolve();
+            assert.equal(await stopped, toBase64(firstChunk));
+            assert.equal(deviceFiles.size, 0);
+          });
+
           it('should delete the chunks at once if the session is shut down unexpectedly', async function () {
             driver.sessionId = 'session';
             await startSecondChunk();
             const stopped = assert.rejects(driver.stopRecordingScreen(), /does not exist/);
             await firstPullStarted.promise;
             await driver.startUnexpectedShutdown();
+            assert.equal(deviceFiles.size, 0);
+
+            firstPull.resolve();
+            await stopped;
+          });
+
+          it('should delete the chunks at once if the session is shut down unexpectedly twice', async function () {
+            driver.sessionId = 'session';
+            const lookup = Promise.withResolvers<number[]>();
+            getProcessIds.resetHistory();
+            getProcessIds.onFirstCall().returns(lookup.promise);
+            const stopped = assert.rejects(driver.stopRecordingScreen(), /does not exist/);
+            const shutdown = driver.startUnexpectedShutdown();
+            await setImmediate();
+            await driver.startUnexpectedShutdown();
+            lookup.resolve([42]);
+            await shutdown;
             assert.equal(deviceFiles.size, 0);
 
             firstPull.resolve();
@@ -664,25 +726,24 @@ describe('recording the screen', {timeout: 60000}, function () {
             assert.equal(deviceFiles.size, 0);
           });
 
-          it('should not kill other recorders if the recording cannot be stopped', async function () {
-            const killStarted = Promise.withResolvers<void>();
-            const killed = Promise.withResolvers<void>();
-            const signals: string[] = [];
-            shell.withArgs(sinon.match.array.startsWith(['kill'])).callsFake(async ([, signal]) => {
-              signals.push(signal);
-              killStarted.resolve();
-              await killed.promise;
-            });
-            sandbox.stub(processes[0], 'stop').rejects(new Error('timed out'));
+          it('should kill the recorder before the session ends if it cannot be stopped', async function () {
+            const interrupt = shell.withArgs(sinon.match.array.startsWith(['kill', '-2']));
+            interrupt.rejects(new Error('device offline'));
+            const processStop = Promise.withResolvers<void>();
+            sandbox.stub(processes[0], 'stop').returns(processStop.promise);
             const stopped = assert.rejects(driver.stopRecordingScreen(), /Unable to stop screen recording/);
-            await killStarted.promise;
-            const deleted = driver.deleteSession();
+            let wasRecording: boolean | undefined;
+            const deleted = (async () => {
+              await driver.deleteSession();
+              wasRecording = processes[0].isOnDevice;
+            })();
             await setImmediate();
-            killed.reject(new Error('device offline'));
+            processStop.reject(new Error('timed out'));
 
             await stopped;
             await deleted;
-            assert.deepEqual(signals, ['-2']);
+            sinon.assert.calledOnce(interrupt);
+            assert.equal(wasRecording, false);
             assert.equal(deviceFiles.size, 0);
           });
 
@@ -760,22 +821,14 @@ describe('recording the screen', {timeout: 60000}, function () {
             fileExists.onSecondCall().returns(fileCheck.promise);
             const started = assert.rejects(driver.startRecordingScreen({forceRestart: true}));
             await setImmediate();
-            const kill = Promise.withResolvers<void>();
-            const killStarted = Promise.withResolvers<void>();
-            shell.withArgs(sinon.match.array.startsWith(['kill', '-2'])).callsFake(async () => {
-              killStarted.resolve();
-              await kill.promise;
-            });
-            const stopped = assert.rejects(driver.stopRecordingScreen());
-            await killStarted.promise;
             await driver.deleteSession();
-            shell.resetHistory();
+            const nextSessionRecorder = new FakeScreenRecord();
+            await nextSessionRecorder.start();
+            processes.push(nextSessionRecorder);
 
             fileCheck.reject(new Error('device offline'));
             await started;
-            sinon.assert.neverCalledWith(shell, sinon.match.array.startsWith(['kill', '-15']));
-            kill.reject(new Error('device offline'));
-            await stopped;
+            assert.equal(nextSessionRecorder.isRunning, true);
           });
 
           it('should not report the recording as kept if the session ends during the file check', async function () {
