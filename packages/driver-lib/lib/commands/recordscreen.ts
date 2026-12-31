@@ -439,6 +439,8 @@ async function scheduleScreenRecord(
   let hasEndedEarly = false;
   let hasFailed = false;
   recordingProc.on('end', () => {
+    // The recorder on the device has finished as well, so there is nothing to stop anymore
+    recordingProperties.recordingProcess = null;
     if (isFileCreated) {
       scheduleNextChunk.bind(this)(recordingProperties);
     } else {

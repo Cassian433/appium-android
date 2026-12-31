@@ -559,6 +559,28 @@ describe('recording the screen', {timeout: 60000}, function () {
           assert.equal(processes.length, 2);
         });
 
+        it('should not stop other recorders if the recording has already reached its time limit', async function () {
+          const {timer} = driver._screenRecordingProperties!;
+          const duration = timer.getDuration();
+          sandbox.stub(duration, 'asSeconds').get(() => 180);
+          sandbox.stub(timer, 'getDuration').returns(duration);
+          processes[0].end();
+          assert.equal(processes.length, 1);
+          const otherRecorder = await startNextSessionRecorder();
+          await driver.deleteSession();
+
+          assert.equal(deviceFiles.size, 0);
+          assert.equal(otherRecorder.isOnDevice, true);
+        });
+
+        it('should stop the recorder if the local process has lost the connection to it', async function () {
+          const [proc] = processes;
+          proc.isRunning = false;
+          proc.emit('die', 1, null);
+          await driver.deleteSession();
+          assert.equal(proc.isOnDevice, false);
+        });
+
         it('should stop the local process and delete its file if the device kill fails', async function () {
           shell.withArgs(sinon.match.array.startsWith(['kill'])).rejects(new Error('device offline'));
           await driver.deleteSession();
